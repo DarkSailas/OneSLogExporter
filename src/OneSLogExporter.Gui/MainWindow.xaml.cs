@@ -17,6 +17,7 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Media;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Win32;
 using OneSLogExporter.Core.Models;
@@ -31,6 +32,21 @@ namespace OneSLogExporter.Gui;
 /// </summary>
 public partial class MainWindow : Window
 {
+    private static bool TryRecordUnavailableFile(Exception error, string path,
+        System.Collections.Concurrent.ConcurrentDictionary<string, string> unavailableFiles)
+    {
+        var reason = error switch
+        {
+            UnauthorizedAccessException => "нет доступа",
+            FileNotFoundException or DirectoryNotFoundException => "файл перемещён или удалён",
+            IOException io when LogFileReader.IsSharingViolation(io) => "файл занят",
+            SqliteException { SqliteErrorCode: 5 or 6 } => "база занята",
+            SqliteException { SqliteErrorCode: 14 } => "база недоступна",
+            _ => null
+        };
+        return reason is not null && (unavailableFiles.TryAdd(path, reason) || unavailableFiles.ContainsKey(path));
+    }
+
     [DllImport("kernel32.dll", EntryPoint = "SetProcessWorkingSetSize", ExactSpelling = true, CharSet = CharSet.Ansi, SetLastError = true)]
     private static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
 
@@ -60,6 +76,8 @@ public partial class MainWindow : Window
     private ICollectionView? _tgCollectionView;
     private ICollectionView? _lgCollectionView;
     private CancellationTokenSource? _parsingCts;
+    // Ограничиваем число операций, которые могут одновременно ждать ответа файловой системы.
+    private readonly SemaphoreSlim _journalReaders = new(2);
     private long _lastProgressUpdateTick;
     private Popup? _lastClosedPopup;
     private long _lastPopupCloseTick;
@@ -159,6 +177,10 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        TgFieldEditor.Configure<TechLogDoc>();
+        LgFieldEditor.Configure<EventLogDoc>();
+        TgFieldEditor.FiltersApplied += (_, _) => RefreshTgFilter();
+        LgFieldEditor.FiltersApplied += (_, _) => RefreshLgFilter();
         WindowState = WindowState.Maximized;
         TrySetWindowIcon();
         InitAppBuildDate();
@@ -245,14 +267,15 @@ public partial class MainWindow : Window
     /// <summary>
     /// Потокобезопасное плавное обновление процента и деталей прогресс-бара с троттлингом.
     /// </summary>
-    private void UpdateProgress(double percent, string details = "")
+    private void UpdateProgress(CancellationToken ct, double percent, string details)
     {
+        if (ct.IsCancellationRequested) return;
         var now = Stopwatch.GetTimestamp();
         // Обновляем UI с частотой ~20 fps, чтобы поток отрисовки не зависал
-        if (percent < 100.0 && (now - _lastProgressUpdateTick) < (Stopwatch.Frequency / 20))
+        var previous = Volatile.Read(ref _lastProgressUpdateTick);
+        if (now - previous < (Stopwatch.Frequency / 20) ||
+            Interlocked.CompareExchange(ref _lastProgressUpdateTick, now, previous) != previous)
             return;
-
-        _lastProgressUpdateTick = now;
 
         Dispatcher.InvokeAsync(() =>
         {
@@ -263,7 +286,7 @@ public partial class MainWindow : Window
             {
                 TxtProgressDetails.Text = details;
             }
-        }, System.Windows.Threading.DispatcherPriority.Background);
+        }, System.Windows.Threading.DispatcherPriority.Background, ct);
     }
 
     /// <summary>
@@ -271,12 +294,49 @@ public partial class MainWindow : Window
     /// </summary>
     private void BtnCancelParsing_Click(object sender, RoutedEventArgs e)
     {
-        if (_parsingCts != null && !_parsingCts.IsCancellationRequested)
+        if (_parsingCts is not { IsCancellationRequested: false } operation) return;
+
+        BtnCancelGlobal.IsEnabled = false;
+        BtnCancelTg.IsEnabled = false;
+        BtnCancelLg.IsEnabled = false;
+        TxtStatus.Text = "Остановка загрузки журнала…";
+        operation.Cancel();
+    }
+
+    private Task RunJournalReaderAsync(Func<CancellationToken, Task> read, CancellationToken ct) =>
+        Task.Run(async () =>
         {
-            _parsingCts.Cancel();
-            TxtStatus.Text = "⏳ Отправлен сигнал остановки... Завершение текущих потоков чтения.";
-            BtnCancelGlobal.IsEnabled = false;
+            await _journalReaders.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                await read(ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                _journalReaders.Release();
+            }
+        });
+
+    private Task ShowReaderStatusAsync(Action action, CancellationToken ct) =>
+        Dispatcher.InvokeAsync(action, System.Windows.Threading.DispatcherPriority.Background, ct).Task;
+
+    private static void ReleaseJournalReader(Task? reader, CancellationTokenSource cancellation)
+    {
+        if (reader == null || reader.IsCompleted)
+        {
+            _ = reader?.Exception;
+            cancellation.Cancel();
+            cancellation.Dispose();
+            return;
         }
+
+        // SMB-вызов может вернуться позднее. Удерживаем токен до завершения фонового чтения.
+        _ = reader.ContinueWith(completed =>
+        {
+            _ = completed.Exception;
+            cancellation.Dispose();
+        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
     /// <summary>
@@ -449,7 +509,7 @@ public partial class MainWindow : Window
     /// <summary>
     /// Клик по кнопке "ОБЗОР ▾" Технологического Журнала - открытие выпадающего меню выбора каталога или файла.
     /// </summary>
-    private void BtnBrowseTg_Click(object sender, RoutedEventArgs e)
+    private void OpenButtonMenu_Click(object sender, RoutedEventArgs e)
     {
         if (sender is Button btn && btn.ContextMenu != null)
         {
@@ -515,16 +575,6 @@ public partial class MainWindow : Window
     /// <summary>
     /// Клик по кнопке "ОБЗОР ▾" Журнала Регистрации - открытие выпадающего меню выбора каталога или файла.
     /// </summary>
-    private void BtnBrowseLg_Click(object sender, RoutedEventArgs e)
-    {
-        if (sender is Button btn && btn.ContextMenu != null)
-        {
-            btn.ContextMenu.PlacementTarget = btn;
-            btn.ContextMenu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom;
-            btn.ContextMenu.IsOpen = true;
-        }
-    }
-
     private void MenuItemBrowseLgFolder_Click(object sender, RoutedEventArgs e)
     {
         var dialog = new OpenFolderDialog
@@ -609,36 +659,215 @@ public partial class MainWindow : Window
     /// <summary>
     /// Высокопроизводительный потоковый парсинг Технологического Журнала с возможностью мгновенной отмены.
     /// </summary>
-    private async void BtnParseTg_Click(object sender, RoutedEventArgs e)
+    private async void BtnParseTg_Click(object sender, RoutedEventArgs e) =>
+        await OpenJournalAsync(TxtTgPath.Text, preferEventLog: false);
+
+    private async void BtnParseLg_Click(object sender, RoutedEventArgs e) =>
+        await OpenJournalAsync(TxtLgPath.Text, preferEventLog: true);
+
+    private async Task OpenJournalAsync(string path, bool preferEventLog)
     {
-        var path = TxtTgPath.Text.Trim();
-        if (!Directory.Exists(path) && !File.Exists(path))
+        if (_parsingCts != null) return;
+
+        path = path.Trim();
+        if (path.Length == 0)
         {
-            MessageBox.Show($"Путь к ТЖ не найден: {path}", "Ошибка", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show("Укажите путь к журналу.", "Ошибка", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
-        _parsingCts = new CancellationTokenSource();
-        var ct = _parsingCts.Token;
+        using var operation = new CancellationTokenSource();
+        _parsingCts = operation;
+        BtnParseTg.IsEnabled = BtnParseLg.IsEnabled = false;
+        var sourceCancel = preferEventLog ? BtnCancelLg : BtnCancelTg;
+        sourceCancel.IsEnabled = true;
+        sourceCancel.Visibility = Visibility.Visible;
 
-        BtnParseTg.IsEnabled = false;
+        var emptyTitle = preferEventLog ? TxtLgEmptyTitle : TxtTgEmptyTitle;
+        var emptyHint = preferEventLog ? TxtLgEmptyHint : TxtTgEmptyHint;
+        try
+        {
+            TxtStatus.Text = "Поиск файлов журнала…";
+            ShowProgress("Определение типа журнала…");
+
+            var discovery = CancellationTokenSource.CreateLinkedTokenSource(operation.Token);
+            var discoveryToken = discovery.Token;
+            List<TechLogFileEntry> techFiles = [];
+            List<EventLogFileEntry> eventFiles = [];
+            var reader = RunJournalReaderAsync(async token =>
+            {
+                (techFiles, eventFiles) = await DiscoverJournalAsync(path, preferEventLog, token).ConfigureAwait(false);
+            }, discoveryToken);
+            try
+            {
+                await reader.WaitAsync(discoveryToken);
+                operation.Token.ThrowIfCancellationRequested();
+            }
+            finally
+            {
+                ReleaseJournalReader(reader, discovery);
+            }
+
+            sourceCancel.Visibility = Visibility.Collapsed;
+            if (eventFiles.Count > 0)
+            {
+                TxtLgPath.Text = path;
+                MainTabControl.SelectedItem = TabLg;
+                await ParseLgAsync(path, eventFiles, operation.Token);
+            }
+            else if (techFiles.Count > 0)
+            {
+                TxtTgPath.Text = path;
+                MainTabControl.SelectedItem = TabTg;
+                await ParseTgAsync(techFiles, operation.Token);
+            }
+            else
+            {
+                var title = "Файлы журнала не найдены";
+                SetJournalEmptyState(emptyTitle, emptyHint, title, "Укажите файл или папку с технологическим журналом или журналом регистрации.");
+                TxtStatus.Text = $"{title} · {path}";
+            }
+        }
+        catch (OperationCanceledException) when (operation.IsCancellationRequested)
+        {
+            TxtStatus.Text = "Загрузка журнала остановлена";
+        }
+        catch (Exception ex)
+        {
+            ShowJournalReadError(emptyTitle, emptyHint, "журнала", ex);
+        }
+        finally
+        {
+            HideProgress();
+            BtnParseTg.IsEnabled = BtnParseLg.IsEnabled = true;
+            BtnCancelTg.Visibility = BtnCancelLg.Visibility = Visibility.Collapsed;
+            _parsingCts = null;
+        }
+    }
+
+    private async Task<(List<TechLogFileEntry>, List<EventLogFileEntry>)> DiscoverJournalAsync(
+        string path, bool preferEventLog, CancellationToken ct)
+    {
+        FileAttributes attributes;
+        try { attributes = File.GetAttributes(path); }
+        catch (FileNotFoundException) { return ([], []); }
+        catch (DirectoryNotFoundException) { return ([], []); }
+
+        var scanProgress = new InlineProgress<(int Directories, int Files)>(p =>
+            UpdateProgress(ct, 0, $"Поиск файлов ЖР: каталогов {p.Directories:N0}, файлов {p.Files:N0}"));
+
+        if ((attributes & FileAttributes.Directory) == 0)
+        {
+            var isEventLog = Path.GetExtension(path).ToLowerInvariant() switch
+            {
+                ".lgp" or ".lgd" or ".lgf" or ".lgx" => true,
+                ".log" or ".txt" => false,
+                _ when LogDiscovery.IsJsonFile(path) => await DetectJsonJournalAsync(path, ct).ConfigureAwait(false) ?? preferEventLog,
+                _ => preferEventLog
+            };
+            return isEventLog
+                ? ([], LogDiscovery.ScanEventLogFiles(path, scanProgress, ct))
+                : (LogDiscovery.FindTechLogFileEntries(path, ct).ToList(), []);
+        }
+
+        if (preferEventLog)
+        {
+            var eventFiles = LogDiscovery.ScanEventLogFiles(path, scanProgress, ct);
+            if (eventFiles.Count > 0) return ([], eventFiles);
+        }
+
+        var techFiles = LogDiscovery.FindTechLogFileEntries(path, ct).ToList();
+        if (techFiles.Count > 0 && Path.GetExtension(techFiles[0].FilePath).Equals(".log", StringComparison.OrdinalIgnoreCase))
+            return (techFiles, []);
+
+        if (!preferEventLog)
+        {
+            var eventFiles = LogDiscovery.ScanEventLogFiles(path, scanProgress, ct);
+            if (eventFiles.Count > 0) return ([], eventFiles);
+        }
+
+        if (techFiles.Count > 0 && LogDiscovery.IsJsonFile(techFiles[0].FilePath))
+        {
+            List<TechLogFileEntry> techDumps = [];
+            List<EventLogFileEntry> eventDumps = [];
+            foreach (var file in techFiles)
+            {
+                if (await DetectJsonJournalAsync(file.FilePath, ct).ConfigureAwait(false) ?? preferEventLog)
+                    eventDumps.Add(new EventLogFileEntry(file.FilePath, file.Length, DateTime.MinValue, null));
+                else
+                    techDumps.Add(file);
+            }
+
+            if (eventDumps.Count > 0 && (preferEventLog || techDumps.Count == 0)) return ([], eventDumps);
+            return (techDumps, []);
+        }
+
+        return (techFiles, []);
+    }
+
+    private static async Task<bool?> DetectJsonJournalAsync(string path, CancellationToken ct)
+    {
+        try
+        {
+            // Признаки формата есть в начале записи. Большой дамп открывается потоково при импорте.
+            await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            using var reader = new StreamReader(stream);
+            var chars = new char[16 * 1024];
+            var count = await reader.ReadBlockAsync(chars.AsMemory(), ct).ConfigureAwait(false);
+            var json = new Utf8JsonReader(Encoding.UTF8.GetBytes(chars, 0, count), isFinalBlock: false, state: default);
+            while (json.Read())
+            {
+                if (json.TokenType != JsonTokenType.PropertyName) continue;
+
+                var name = json.GetString();
+                if (name is null) continue;
+                switch (name.ToUpperInvariant())
+                {
+                    case "DURATIONSEC":
+                    case "PROCESSID":
+                    case "PROCESSNAME":
+                    case "OSTHREAD":
+                        return false;
+                    case "SEVERITY":
+                    case "TRANSACTIONNUMBER":
+                    case "METADATAUUID":
+                    case "USERUUID":
+                        return true;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            // Неоднозначный или занятый дамп обрабатывает парсер выбранной вкладки.
+        }
+        return null;
+    }
+
+    private async Task ParseTgAsync(List<TechLogFileEntry> files, CancellationToken ct)
+    {
+        var readerCancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var readerToken = readerCancellation.Token;
+        Task? workerTask = null;
+
+        BtnCancelTg.IsEnabled = true;
         BtnCancelTg.Visibility = Visibility.Visible;
-        TxtStatus.Text = File.Exists(path)
-            ? $"Потоковый разбор файла ТЖ: {Path.GetFileName(path)}..."
-            : "Поиск и потоковый разбор файлов Технологического Журнала...";
+        TxtStatus.Text = "Поиск файлов ТЖ…";
+        GridTg.ItemsSource = null;
+        _tgCollectionView = null;
         _techLogDocs.Clear();
         SetTgLoadedRange(false);
         _techLogDocs.TrimExcess();
         _tgSessionCache?.Dispose();
-        _tgSessionCache = SessionCacheService.CreateTechLogCache();
+        _tgSessionCache = null;
         UpdateTempSizeBadge();
-        DeepGarbageCollection();
-        GridTg.ItemsSource = null;
         ShowProgress("Подготовка и сканирование файлов ТЖ...");
 
         try
         {
             var maxDocs = GetPreviewLimit(CmbTgLimit);
+            if (maxDocs == int.MaxValue)
+                _tgSessionCache = SessionCacheService.CreateTechLogCache();
             var effectiveMax = maxDocs; // Без искусственных ограничений: "Все записи" парсит весь массив полностью
             var tgFilter = BuildTgFilterSnapshot();
             var loadArchiveTg = ChkTgLoadArchive?.IsChecked == true;
@@ -651,44 +880,31 @@ public partial class MainWindow : Window
                 });
             }
 
-            var channel = Channel.CreateBounded<TechLogDoc>(new BoundedChannelOptions(100_000)
+            var unavailableFiles = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var channel = Channel.CreateBounded<TechLogDoc>(new BoundedChannelOptions(2_048)
             {
                 FullMode = BoundedChannelFullMode.Wait,
                 SingleReader = true
             });
 
-            var workerTask = Task.Run(async () =>
+            var dateFrom = _tgFilterDateFrom;
+            var dateTo = _tgFilterDateTo;
+            workerTask = RunJournalReaderAsync(async readToken =>
             {
                 try
                 {
-                    var logItems = LogDiscovery.FindTechLogFiles(path).ToList();
-                    if (logItems.Count == 0 && File.Exists(path))
-                    {
-                        var (pName, pId) = LogDiscovery.ParseProcessInfo(path);
-                        logItems.Add((path, pName, pId, Path.GetFileName(Path.GetDirectoryName(path) ?? "default") ?? "default"));
-                    }
-
-                    if (logItems.Count == 0)
-                    {
-                        await Dispatcher.InvokeAsync(() =>
-                        {
-                            MessageBox.Show($"Файлы Технологического Журнала не найдены по пути: {path}", "Предупреждение", MessageBoxButton.OK, MessageBoxImage.Information);
-                            TxtStatus.Text = "Файлы ТЖ не найдены.";
-                            HideProgress();
-                        });
-                        return;
-                    }
+                    var logItems = files.Select(file => (File: file, Date: TryExtractTechLogFileDate(file.FilePath))).ToList();
 
                     if (logItems.Count > 1)
                     {
-                        logItems = logItems.OrderByDescending(x => TryExtractTechLogFileDate(x.FilePath) ?? DateTime.MinValue).ToList();
-                        if (_tgFilterDateFrom.HasValue || _tgFilterDateTo.HasValue)
+                        logItems = logItems.OrderByDescending(x => x.Date ?? DateTime.MinValue).ToList();
+                        if (dateFrom.HasValue || dateTo.HasValue)
                         {
-                            var minDate = _tgFilterDateFrom?.Date ?? DateTime.MinValue;
-                            var maxDate = _tgFilterDateTo?.Date ?? DateTime.MaxValue;
+                            var minDate = dateFrom?.Date ?? DateTime.MinValue;
+                            var maxDate = dateTo?.Date ?? DateTime.MaxValue;
                             var filtered = logItems.Where(item =>
                             {
-                                var d = TryExtractTechLogFileDate(item.FilePath);
+                                var d = item.Date;
                                 return !d.HasValue || (d.Value >= minDate && d.Value <= maxDate);
                             }).ToList();
                             if (filtered.Count > 0) logItems = filtered;
@@ -699,72 +915,72 @@ public partial class MainWindow : Window
                             var cutoff = DateTime.Today.AddDays(-1);
                             var recent = logItems.Where(item =>
                             {
-                                var d = TryExtractTechLogFileDate(item.FilePath);
+                                var d = item.Date;
                                 return !d.HasValue || d.Value >= cutoff;
                             }).ToList();
                             if (recent.Count > 0) logItems = recent;
                         }
                     }
 
-                    long totalBytes = 0;
-                    foreach (var item in logItems)
-                    {
-                        try { totalBytes += new FileInfo(item.FilePath).Length; } catch { }
-                    }
+                    var totalBytes = logItems.Sum(item => item.File.Length);
 
-                    await Dispatcher.InvokeAsync(() =>
+                    await ShowReaderStatusAsync(() =>
                     {
                         TxtStatus.Text = $"Разбор {logItems.Count} файлов ТЖ ({FormatFileSize(totalBytes)})...";
-                    });
+                    }, readToken);
 
-                    var maxDegree = Math.Clamp(Environment.ProcessorCount, 2, 16);
+                    var maxDegree = Math.Clamp(Environment.ProcessorCount, 2, 8);
                     long processedBytes = 0;
                     int completedFiles = 0;
 
                     await Parallel.ForEachAsync(logItems, new ParallelOptions
                     {
                         MaxDegreeOfParallelism = maxDegree,
-                        CancellationToken = ct
-                    }, async (item, token) =>
+                        CancellationToken = readToken
+                    }, async (entry, token) =>
                     {
-                        long fileLength = 0;
-                        try { fileLength = new FileInfo(item.FilePath).Length; } catch { }
+                        var item = entry.File;
 
-                        if (LogDiscovery.IsJsonFile(item.FilePath))
+                        try
                         {
-                            await foreach (var doc in TechLogParser.ParseJsonDumpAsync(item.FilePath, ct: token).ConfigureAwait(false))
+                            if (LogDiscovery.IsJsonFile(item.FilePath))
                             {
-                                if (tgFilter.HasAnyCriteria && !tgFilter.Matches(doc))
-                                    continue;
-
-                                if (!channel.Writer.TryWrite(doc))
+                                await foreach (var doc in TechLogParser.ParseJsonDumpAsync(item.FilePath, ct: token).ConfigureAwait(false))
                                 {
-                                    await channel.Writer.WriteAsync(doc, token).ConfigureAwait(false);
+                                    if (tgFilter.HasAnyCriteria && !tgFilter.Matches(doc))
+                                        continue;
+
+                                    if (!channel.Writer.TryWrite(doc))
+                                    {
+                                        await channel.Writer.WriteAsync(doc, token).ConfigureAwait(false);
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                await foreach (var doc in TechLogParser.ParseFileAsync(item.FilePath, item.ProcessName, item.ProcessId, ct: token).ConfigureAwait(false))
+                                {
+                                    if (tgFilter.HasAnyCriteria && !tgFilter.Matches(doc))
+                                        continue;
+
+                                    if (!channel.Writer.TryWrite(doc))
+                                    {
+                                        await channel.Writer.WriteAsync(doc, token).ConfigureAwait(false);
+                                    }
                                 }
                             }
                         }
-                        else
-                        {
-                            await foreach (var doc in TechLogParser.ParseFileAsync(item.FilePath, item.ProcessName, item.ProcessId, ct: token).ConfigureAwait(false))
-                            {
-                                if (tgFilter.HasAnyCriteria && !tgFilter.Matches(doc))
-                                    continue;
+                        catch (Exception error) when (TryRecordUnavailableFile(error, item.FilePath, unavailableFiles)) { }
 
-                                if (!channel.Writer.TryWrite(doc))
-                                {
-                                    await channel.Writer.WriteAsync(doc, token).ConfigureAwait(false);
-                                }
-                            }
-                        }
-
+                        readToken.ThrowIfCancellationRequested();
                         var currentDone = Interlocked.Increment(ref completedFiles);
-                        var currentBytes = Interlocked.Add(ref processedBytes, fileLength);
+                        var currentBytes = Interlocked.Add(ref processedBytes, item.Length);
                         var filePct = logItems.Count > 0 ? (double)currentDone / logItems.Count * 100.0 : 0.0;
                         var bytePct = totalBytes > 0 ? (double)currentBytes / totalBytes * 100.0 : 0.0;
                         var pct = Math.Max(filePct, bytePct);
                         var tgCount = _tgSessionCache?.TotalCount ?? _techLogDocs.Count;
                         var notice = maxDocs == int.MaxValue && tgCount >= 500_000 ? " • ⚠️ Режим «Все записи» (кэш на SSD)" : "";
-                        UpdateProgress(pct, $"Файлов {currentDone}/{logItems.Count} ({FormatFileSize(currentBytes)} / {FormatFileSize(totalBytes)}) • Отобрано: {tgCount:N0}{notice}");
+                        UpdateProgress(readToken, pct, $"Файлов {currentDone}/{logItems.Count} ({FormatFileSize(currentBytes)} / {FormatFileSize(totalBytes)}) • Отобрано: {tgCount:N0}{notice}");
                     });
                 }
                 catch (OperationCanceledException) { }
@@ -772,15 +988,15 @@ public partial class MainWindow : Window
                 {
                     channel.Writer.Complete();
                 }
-            }, ct);
+            }, readerToken);
 
             var isUnlimitedMode = maxDocs == int.MaxValue;
-            const int maxUiPreview = 100_000;
+            const int maxUiPreview = 20_000;
             var targetUiCap = isUnlimitedMode ? maxUiPreview : maxDocs;
 
             var consumerTask = Task.Run(async () =>
             {
-                var batch = isUnlimitedMode ? new List<TechLogDoc>(20_000) : null;
+                var batch = isUnlimitedMode ? new List<TechLogDoc>(4000) : null;
                 var uiBatch = new List<TechLogDoc>(5000);
                 var lastUiTick = Stopwatch.GetTimestamp();
                 int uiAdded = 0;
@@ -791,6 +1007,7 @@ public partial class MainWindow : Window
                     {
                         while (channel.Reader.TryRead(out var doc))
                         {
+                            ct.ThrowIfCancellationRequested();
                             if (isUnlimitedMode)
                             {
                                 batch!.Add(doc);
@@ -804,11 +1021,11 @@ public partial class MainWindow : Window
 
                             if (!isUnlimitedMode && uiAdded >= targetUiCap)
                             {
-                                _parsingCts?.Cancel();
+                                readerCancellation.Cancel();
                                 break;
                             }
 
-                            if (isUnlimitedMode && batch!.Count >= 20_000)
+                            if (isUnlimitedMode && batch!.Count >= 4000)
                             {
                                 if (_tgSessionCache != null)
                                 {
@@ -820,7 +1037,7 @@ public partial class MainWindow : Window
                                 {
                                     var staging = uiBatch.ToArray();
                                     uiBatch.Clear();
-                                    _ = Dispatcher.InvokeAsync(() =>
+                                    await Dispatcher.InvokeAsync(() =>
                                     {
                                         _techLogDocs.AddRange(staging);
                                     }, System.Windows.Threading.DispatcherPriority.Background);
@@ -830,7 +1047,7 @@ public partial class MainWindow : Window
                                 if ((now - lastUiTick) * 1000.0 / Stopwatch.Frequency >= 120)
                                 {
                                     lastUiTick = now;
-                                    _ = Dispatcher.InvokeAsync(() =>
+                                    await Dispatcher.InvokeAsync(() =>
                                     {
                                         UpdateTgCountStatus();
                                         UpdateTempSizeBadge();
@@ -841,7 +1058,7 @@ public partial class MainWindow : Window
                             {
                                 var staging = uiBatch.ToArray();
                                 uiBatch.Clear();
-                                _ = Dispatcher.InvokeAsync(() =>
+                                await Dispatcher.InvokeAsync(() =>
                                 {
                                     _techLogDocs.AddRange(staging);
                                     UpdateTgCountStatus();
@@ -869,14 +1086,14 @@ public partial class MainWindow : Window
                                 {
                                     var staging = uiBatch.ToArray();
                                     uiBatch.Clear();
-                                    _ = Dispatcher.InvokeAsync(() =>
+                                    await Dispatcher.InvokeAsync(() =>
                                     {
                                         _techLogDocs.AddRange(staging);
                                     }, System.Windows.Threading.DispatcherPriority.Background);
                                 }
 
                                 lastUiTick = now;
-                                _ = Dispatcher.InvokeAsync(() =>
+                                await Dispatcher.InvokeAsync(() =>
                                 {
                                     UpdateTgCountStatus();
                                     UpdateTempSizeBadge();
@@ -906,23 +1123,18 @@ public partial class MainWindow : Window
                     }
                 }
                 catch (OperationCanceledException) { }
+                catch
+                {
+                    readerCancellation.Cancel();
+                    throw;
+                }
             }, ct);
 
             try
             {
-                await Task.WhenAll(workerTask, consumerTask);
+                await Task.WhenAll(workerTask.WaitAsync(readerToken), consumerTask);
             }
-            catch (OperationCanceledException) { }
-
-            if (_tgSessionCache != null && _tgSessionCache.TotalCount > 0)
-            {
-                try
-                {
-                    var tgCache = _tgSessionCache;
-                    await Task.Run(() => tgCache.EnsureIndexesAsync(CancellationToken.None).AsTask());
-                }
-                catch { }
-            }
+            catch (OperationCanceledException) when (readerToken.IsCancellationRequested) { }
 
             UpdateTempSizeBadge();
             var totalTgCount = (_tgSessionCache != null && _tgSessionCache.TotalCount > 0) ? _tgSessionCache.TotalCount : _techLogDocs.Count;
@@ -935,28 +1147,32 @@ public partial class MainWindow : Window
                 TxtStatus.Text = $"Разбор ТЖ завершен. Загружено {totalTgCount:N0} записей.";
             }
 
-            if (_techLogDocs.Count > 100_000)
-            {
-                TxtStatus.Text = $"Подготовка таблицы и фасетных фильтров для {_techLogDocs.Count:N0} записей...";
-                await Task.Yield();
-            }
-
-            // Сортировка по активным колонкам (Direct In-Memory Sort)
-            if (_activeTgSorts.Count > 0)
+            if (!ct.IsCancellationRequested)
             {
                 if (_techLogDocs.Count > 100_000)
-                    await Task.Run(() => SortTechLogDocs(_techLogDocs, _activeTgSorts));
-                else
-                    SortTechLogDocs(_techLogDocs, _activeTgSorts);
-            }
-            else
-            {
-                ApplyTgSortPreset();
-            }
+                {
+                    TxtStatus.Text = $"Подготовка таблицы и фасетных фильтров для {_techLogDocs.Count:N0} записей...";
+                    await Task.Yield();
+                }
 
-            PopulateTgEventFilterItems();
-            PopulateTgExcludeFilterItems();
-            PopulateTgFieldValues();
+                // Сортировка по активным колонкам (Direct In-Memory Sort)
+                if (_activeTgSorts.Count > 0)
+                {
+                    if (_techLogDocs.Count > 100_000)
+                        await Task.Run(() => SortTechLogDocs(_techLogDocs, _activeTgSorts));
+                    else
+                        SortTechLogDocs(_techLogDocs, _activeTgSorts);
+                }
+                else
+                {
+                    ApplyTgSortPreset();
+                }
+
+                PopulateTgEventFilterItems();
+                PopulateTgExcludeFilterItems();
+                PopulateTgFieldValues();
+                TgFieldEditor.UpdateKeys(_techLogDocs.Take(2000).SelectMany(doc => doc.Properties.Keys));
+            }
             _currentTgSnapshot = BuildTgFilterSnapshot();
             _tgCollectionView = CollectionViewSource.GetDefaultView(_techLogDocs);
             _tgCollectionView.Filter = FilterTgDoc;
@@ -968,7 +1184,7 @@ public partial class MainWindow : Window
             }
 
             GridTg.ItemsSource = _tgCollectionView;
-            SetTgLoadedRange(true);
+            SetTgLoadedRange(_techLogDocs.Count > 0 && !ct.IsCancellationRequested);
             UpdateTgFilterChips();
             UpdateTgCountStatus();
             if (_techLogDocs.Count > 0)
@@ -976,32 +1192,19 @@ public partial class MainWindow : Window
                 GridTg.SelectedIndex = 0;
             }
 
-            if (ct.IsCancellationRequested)
-            {
-                TxtStatus.Text = $"⚠️ Парсинг остановлен пользователем! Загружено {_techLogDocs.Count} записей.";
-            }
-            else
-            {
-                TxtStatus.Text = $"Парсинг ТЖ завершен! Загружено {_techLogDocs.Count} записей (отсортировано: сначала новые).";
-            }
+            ReportJournalResult(TxtTgEmptyTitle, TxtTgEmptyHint, _techLogDocs.Count, ct.IsCancellationRequested, unavailableFiles);
         }
         catch (OperationCanceledException)
         {
-            TxtStatus.Text = $"⚠️ Парсинг остановлен пользователем. Загружено {_techLogDocs.Count} записей.";
+            ReportJournalResult(TxtTgEmptyTitle, TxtTgEmptyHint, _techLogDocs.Count, cancelled: true);
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"Ошибка при парсинге ТЖ: {ex.Message}", "Ошибка", MessageBoxButton.OK, MessageBoxImage.Error);
-            TxtStatus.Text = "Ошибка парсинга ТЖ.";
+            ShowJournalReadError(TxtTgEmptyTitle, TxtTgEmptyHint, "ТЖ", ex);
         }
         finally
         {
-            HideProgress();
-            BtnParseTg.IsEnabled = true;
-            BtnCancelTg.Visibility = Visibility.Collapsed;
-            DeepGarbageCollection();
-            _parsingCts?.Dispose();
-            _parsingCts = null;
+            ReleaseJournalReader(workerTask, readerCancellation);
         }
     }
 
@@ -1076,37 +1279,31 @@ public partial class MainWindow : Window
     /// <summary>
     /// Высокопроизводительный потоковый парсинг Журнала Регистрации с возможностью мгновенной отмены.
     /// </summary>
-    private async void BtnParseLg_Click(object sender, RoutedEventArgs e)
+    private async Task ParseLgAsync(string path, List<EventLogFileEntry> files, CancellationToken ct)
     {
-        var path = TxtLgPath.Text.Trim();
-        if (!Directory.Exists(path) && !File.Exists(path))
-        {
-            MessageBox.Show($"Путь к ЖР не найден: {path}", "Ошибка", MessageBoxButton.OK, MessageBoxImage.Warning);
-            return;
-        }
+        var readerCancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var readerToken = readerCancellation.Token;
+        Task? workerTask = null;
 
-        _parsingCts = new CancellationTokenSource();
-        var ct = _parsingCts.Token;
-
-        BtnParseLg.IsEnabled = false;
+        BtnCancelLg.IsEnabled = true;
         BtnCancelLg.Visibility = Visibility.Visible;
-        TxtStatus.Text = File.Exists(path)
-            ? $"Потоковый разбор файла ЖР: {Path.GetFileName(path)}..."
-            : "Поиск словаря и параллельный парсинг файлов Журнала Регистрации...";
+        TxtStatus.Text = "Поиск файлов ЖР…";
+        GridLg.ItemsSource = null;
+        _lgCollectionView = null;
         _eventLogDocs.Clear();
         SetLgLoadedRange(false);
         _eventLogDocs.TrimExcess();
         _lgSessionCache?.Dispose();
-        _lgSessionCache = SessionCacheService.CreateEventLogCache();
+        _lgSessionCache = null;
         UpdateTempSizeBadge();
         UpdateLgCountStatus();
-        DeepGarbageCollection();
-        GridLg.ItemsSource = null;
         ShowProgress("Подготовка к сканированию файлов Журнала Регистрации...");
 
         try
         {
             var maxDocs = GetPreviewLimit(CmbLgLimit);
+            if (maxDocs == int.MaxValue)
+                _lgSessionCache = SessionCacheService.CreateEventLogCache();
             var effectiveMax = maxDocs; // Без искусственных ограничений: "Все записи" парсит весь массив полностью
             var lgFilter = BuildLgFilterSnapshot();
             var loadArchiveLg = ChkLgLoadArchive?.IsChecked == true;
@@ -1119,7 +1316,9 @@ public partial class MainWindow : Window
                 });
             }
 
-            var channel = Channel.CreateBounded<EventLogDoc>(new BoundedChannelOptions(100_000)
+            (string Title, string Hint)? discoveryIssue = null;
+            var unavailableFiles = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var channel = Channel.CreateBounded<EventLogDoc>(new BoundedChannelOptions(2_048)
             {
                 FullMode = BoundedChannelFullMode.Wait,
                 SingleReader = true
@@ -1128,27 +1327,19 @@ public partial class MainWindow : Window
             var fileBytesRead = new System.Collections.Concurrent.ConcurrentDictionary<string, long>(StringComparer.OrdinalIgnoreCase);
             var fileBytesSkipped = new System.Collections.Concurrent.ConcurrentDictionary<string, long>(StringComparer.OrdinalIgnoreCase);
 
-            var workerTask = Task.Run(async () =>
+            var dateFrom = _lgFilterDateFrom;
+            var dateTo = _lgFilterDateTo;
+            workerTask = RunJournalReaderAsync(async readToken =>
             {
                 try
                 {
-                    // 1. Поиск файлов в фоновом потоке: один проход по каталогу, размеры берутся из листинга
-                    await Dispatcher.InvokeAsync(() => TxtStatus.Text = "Поиск файлов Журнала Регистрации...");
-                    var scanProgress = new InlineProgress<(int Directories, int Files)>(p =>
-                        UpdateProgress(0, $"Поиск файлов ЖР: каталогов {p.Directories:N0}, файлов {p.Files:N0}"));
-                    var entries = LogDiscovery.ScanEventLogFiles(path, scanProgress, ct);
-                    if (entries.Count == 0 && File.Exists(path))
-                    {
-                        entries.Add(new EventLogFileEntry(path, 0, DateTime.MinValue, null));
-                    }
-
-                    var scannedCount = entries.Count;
+                    var entries = files;
 
                     // Отбор по датам идёт отдельно по каждой базе: в каталоге кластера у баз свои файлы и свои даты
                     if (entries.Count > 1)
                     {
-                        var latestOnly = !loadArchiveLg && !_lgFilterDateFrom.HasValue && !_lgFilterDateTo.HasValue;
-                        entries = LogDiscovery.SelectEventLogFilesByDate(entries, _lgFilterDateFrom, _lgFilterDateTo, latestOnly);
+                        var latestOnly = !loadArchiveLg && !dateFrom.HasValue && !dateTo.HasValue;
+                        entries = LogDiscovery.SelectEventLogFilesByDate(entries, dateFrom, dateTo, latestOnly);
                     }
 
                     var lgpFiles = entries.Select(e => e.FilePath).ToList();
@@ -1166,12 +1357,16 @@ public partial class MainWindow : Window
 
                     if (dictPaths.Count == 1)
                     {
-                        var dictProgress = new Progress<(long BytesRead, long TotalBytes)>(p =>
+                        var dictProgress = new InlineProgress<(long BytesRead, long TotalBytes)>(p =>
                         {
                             var pct = p.TotalBytes > 0 ? (double)p.BytesRead / p.TotalBytes * 100.0 : 0.0;
-                            UpdateProgress(pct, $"Словарь 1Cv8.lgf: {FormatFileSize(p.BytesRead)} / {FormatFileSize(p.TotalBytes)}");
+                            UpdateProgress(readToken, pct, $"Словарь 1Cv8.lgf: {FormatFileSize(p.BytesRead)} / {FormatFileSize(p.TotalBytes)}");
                         });
-                        dicts[dictPaths[0]] = await EventLogParser.ParseDictionaryAsync(dictPaths[0], dictProgress, ct).ConfigureAwait(false);
+                        try
+                        {
+                            dicts[dictPaths[0]] = await EventLogParser.ParseDictionaryAsync(dictPaths[0], dictProgress, readToken).ConfigureAwait(false);
+                        }
+                        catch (Exception error) when (TryRecordUnavailableFile(error, dictPaths[0], unavailableFiles)) { }
                     }
                     else if (dictPaths.Count > 1)
                     {
@@ -1179,23 +1374,22 @@ public partial class MainWindow : Window
                         await Parallel.ForEachAsync(dictPaths, new ParallelOptions
                         {
                             MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 2, 8),
-                            CancellationToken = ct
+                            CancellationToken = readToken
                         }, async (dictFile, token) =>
                         {
                             try
                             {
                                 dicts[dictFile] = await EventLogParser.ParseDictionaryAsync(dictFile, token).ConfigureAwait(false);
                             }
-                            catch (IOException) { }
-                            catch (UnauthorizedAccessException) { }
+                            catch (Exception error) when (TryRecordUnavailableFile(error, dictFile, unavailableFiles)) { }
 
                             var done = Interlocked.Increment(ref dictsDone);
-                            UpdateProgress((double)done / dictPaths.Count * 100.0, $"Словари 1Cv8.lgf: {done} / {dictPaths.Count}");
+                            UpdateProgress(readToken, (double)done / dictPaths.Count * 100.0, $"Словари 1Cv8.lgf: {done} / {dictPaths.Count}");
                         }).ConfigureAwait(false);
                     }
                     else if (lgpFiles.Count > 0 && !lgpFiles.TrueForAll(LogDiscovery.IsJsonFile))
                     {
-                        await Dispatcher.InvokeAsync(() => TxtStatus.Text = "ℹ️ Словарь 1Cv8.lgf не найден — автономный разбор по структуре .lgp...");
+                        await ShowReaderStatusAsync(() => TxtStatus.Text = "ℹ️ Словарь 1Cv8.lgf не найден — автономный разбор по структуре .lgp...", readToken);
                     }
 
                     LgfDictionary DictFor(string filePath) =>
@@ -1205,18 +1399,11 @@ public partial class MainWindow : Window
                             ? found
                             : emptyDict;
 
-                    if (ct.IsCancellationRequested) return;
+                    if (readToken.IsCancellationRequested) return;
 
                     if (lgpFiles.Count == 0)
                     {
-                        await Dispatcher.InvokeAsync(() =>
-                        {
-                            MessageBox.Show(scannedCount > 0
-                                ? $"Найдено файлов ЖР: {scannedCount:N0}, но ни один не попадает в заданный интервал дат."
-                                : $"Файлы событий Журнала Регистрации не найдены по пути: {path}", "Предупреждение", MessageBoxButton.OK, MessageBoxImage.Information);
-                            TxtStatus.Text = "Файлы ЖР не найдены.";
-                            HideProgress();
-                        });
+                        discoveryIssue = ("Нет файлов ЖР за выбранные даты", "Измените диапазон дат и откройте журнал снова.");
                         return;
                     }
 
@@ -1225,12 +1412,12 @@ public partial class MainWindow : Window
 
                     var dict = DictFor(lgpFiles[0]);
 
-                    await Dispatcher.InvokeAsync(() =>
+                    await ShowReaderStatusAsync(() =>
                     {
                         TxtStatus.Text = $"Разбор {lgpFiles.Count} файлов ЖР ({FormatFileSize(totalBytes)})...";
-                    });
+                    }, readToken);
 
-                    var maxDegree = Math.Clamp(Environment.ProcessorCount, 2, 12);
+                    var maxDegree = Math.Clamp(Environment.ProcessorCount, 2, 8);
 
                     int completedFiles = 0;
                     long lastUiUpdateTick = 0;
@@ -1241,206 +1428,117 @@ public partial class MainWindow : Window
                     {
                         var singleFile = lgpFiles[0];
 
-                        // Режим 1: Мгновенная загрузка свежих / live записей (LoadArchive = false и нет явного фильтра по дате С)
-                        if (!loadArchiveLg && !_lgFilterDateFrom.HasValue && totalBytes > 20 * 1024 * 1024)
+                        try
                         {
-                            long startOffset = 0;
-                            await using (var fs = new FileStream(singleFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                            // Режим 1: Мгновенная загрузка свежих / live записей (LoadArchive = false и нет явного фильтра по дате С)
+                            if (!loadArchiveLg && !dateFrom.HasValue && totalBytes > 20 * 1024 * 1024)
                             {
-                                var todayOffset = await EventLogParser.FindFastStartOffsetAsync(fs, DateTime.Today, ct).ConfigureAwait(false);
-                                if (todayOffset > 0 && todayOffset < totalBytes - 64 * 1024)
+                                long startOffset = 0;
+                                await using (var fs = await LogFileReader.OpenAsync(singleFile, 64 * 1024, readToken).ConfigureAwait(false))
                                 {
-                                    startOffset = todayOffset;
-                                }
-                                else
-                                {
-                                    // Если в файле нет записей за сегодня (архивный снимок или выходные) -> берем хвост файла
-                                    long tailBytes = Math.Min(totalBytes, maxDocs != int.MaxValue 
-                                        ? Math.Clamp((long)maxDocs * 800, 10 * 1024 * 1024, 100 * 1024 * 1024) 
-                                        : 50 * 1024 * 1024);
-                                    startOffset = Math.Max(0, totalBytes - tailBytes);
-                                }
-                            }
-
-                            var fileProgress = new Progress<EventLogParser.LogReadProgress>(p =>
-                            {
-                                var activeRead = Math.Max(0, p.BytesRead - p.SkippedBytes);
-                                var targetTotal = Math.Max(1, totalBytes - p.SkippedBytes);
-                                var count = _lgSessionCache?.TotalCount ?? _eventLogDocs.Count;
-                                var pct = Math.Clamp((double)activeRead / targetTotal * 100.0, 0.0, 100.0);
-                                UpdateProgress(pct, $"⚡ Свежие записи (live): {FormatFileSize(activeRead)} / {FormatFileSize(targetTotal)} ({pct:F1}%) • Отобрано: {count:N0}");
-                            });
-
-                            await foreach (var doc in EventLogParser.ParseLogAsync(singleFile, dict, fileProgress, ct, startOffset: startOffset).ConfigureAwait(false))
-                            {
-                                if (lgFilter.HasAnyCriteria && !lgFilter.Matches(doc))
-                                    continue;
-
-                                if (!channel.Writer.TryWrite(doc))
-                                {
-                                    await channel.Writer.WriteAsync(doc, ct).ConfigureAwait(false);
-                                }
-                            }
-
-                            UpdateProgress(100.0, $"Готово • Отобрано: {(_lgSessionCache?.TotalCount ?? _eventLogDocs.Count):N0}");
-                        }
-                        // Режим 2: Высокоскоростной параллельный разбор файла на N независимых чанков (когда включен [x] АРХИВ и нет даты С)
-                        else if (loadArchiveLg && !_lgFilterDateFrom.HasValue && totalBytes > 100 * 1024 * 1024)
-                        {
-                            int numChunks = Math.Clamp(Environment.ProcessorCount, 4, 12);
-                            long chunkSize = totalBytes / numChunks;
-                            var chunks = Enumerable.Range(0, numChunks).Select(i => (
-                                Index: i,
-                                Start: i * chunkSize,
-                                End: (i == numChunks - 1) ? long.MaxValue : (i + 1) * chunkSize
-                            )).ToList();
-
-                            var chunkBytesRead = new long[numChunks];
-                            long lastChunkTick = 0;
-
-                            await Parallel.ForEachAsync(chunks, new ParallelOptions
-                            {
-                                MaxDegreeOfParallelism = numChunks,
-                                CancellationToken = ct
-                            }, async (chunk, token) =>
-                            {
-                                var chunkProgress = new Progress<EventLogParser.LogReadProgress>(p =>
-                                {
-                                    Volatile.Write(ref chunkBytesRead[chunk.Index], Math.Max(0, p.BytesRead - chunk.Start));
-                                    var now = Stopwatch.GetTimestamp();
-                                    if ((now - Volatile.Read(ref lastChunkTick)) * 1000.0 / Stopwatch.Frequency >= 80)
+                                    var todayOffset = await EventLogParser.FindFastStartOffsetAsync(fs, DateTime.Today, readToken).ConfigureAwait(false);
+                                    if (todayOffset > 0 && todayOffset < totalBytes - 64 * 1024)
                                     {
-                                        Volatile.Write(ref lastChunkTick, now);
-                                        long curTotal = 0;
-                                        for (int j = 0; j < numChunks; j++) curTotal += Volatile.Read(ref chunkBytesRead[j]);
-                                        var count = _lgSessionCache?.TotalCount ?? _eventLogDocs.Count;
-                                        var pct = Math.Clamp((double)curTotal / totalBytes * 100.0, 0.0, 100.0);
-                                        var notice = maxDocs == int.MaxValue && count >= 500_000 ? " • ⚠️ Режим «Все записи» (кэш на SSD)" : "";
-                                        UpdateProgress(pct, $"⚡ Параллельный разбор ({numChunks} потоков): {FormatFileSize(curTotal)} / {FormatFileSize(totalBytes)} ({pct:F1}%) • Отобрано: {count:N0}{notice}");
-                                    }
-                                });
-
-                                await foreach (var doc in EventLogParser.ParseLogAsync(singleFile, dict, chunkProgress, token, startOffset: chunk.Start, endOffset: chunk.End).ConfigureAwait(false))
-                                {
-                                    if (lgFilter.HasAnyCriteria && !lgFilter.Matches(doc))
-                                        continue;
-
-                                    if (!channel.Writer.TryWrite(doc))
-                                    {
-                                        await channel.Writer.WriteAsync(doc, token).ConfigureAwait(false);
-                                    }
-                                }
-                            }).ConfigureAwait(false);
-
-                            long finalTotal = 0;
-                            for (int j = 0; j < numChunks; j++) finalTotal += Volatile.Read(ref chunkBytesRead[j]);
-                            var finalCount = _lgSessionCache?.TotalCount ?? _eventLogDocs.Count;
-                            UpdateProgress(100.0, $"Разбор завершен ({FormatFileSize(totalBytes)}) • Отобрано: {finalCount:N0}");
-                        }
-                        else
-                        {
-                            // Обычный разбор одиночного файла (если файл небольшой или задан фильтр по дате)
-                            var fileProgress = new Progress<EventLogParser.LogReadProgress>(p =>
-                            {
-                                fileBytesRead[singleFile] = p.BytesRead;
-                                fileBytesSkipped[singleFile] = p.SkippedBytes;
-                                var now = Stopwatch.GetTimestamp();
-                                if ((now - lastUiUpdateTick) * 1000.0 / Stopwatch.Frequency >= 80)
-                                {
-                                    lastUiUpdateTick = now;
-                                    long curTotal = p.BytesRead;
-                                    long skippedTotal = p.SkippedBytes;
-                                    long activeRead = Math.Max(0, curTotal - skippedTotal);
-                                    long targetTotal = Math.Max(1, totalBytes - skippedTotal);
-                                    var count = _lgSessionCache?.TotalCount ?? _eventLogDocs.Count;
-                                    var notice = maxDocs == int.MaxValue && count >= 500_000 ? " • ⚠️ Режим «Все записи» (кэш на SSD)" : "";
-
-                                    if (skippedTotal > 0)
-                                    {
-                                        var pct = Math.Clamp((double)activeRead / targetTotal * 100.0, 0.0, 100.0);
-                                        UpdateProgress(pct, $"⚡ Пропущено: {FormatFileSize(skippedTotal)} • Прочитано: {FormatFileSize(activeRead)} / {FormatFileSize(targetTotal)} ({pct:F1}%) • Отобрано: {count:N0}{notice}");
+                                        startOffset = todayOffset;
                                     }
                                     else
                                     {
-                                        var pct = totalBytes > 0 ? (double)curTotal / totalBytes * 100.0 : 0.0;
-                                        UpdateProgress(pct, $"{FormatFileSize(curTotal)} / {FormatFileSize(totalBytes)} ({pct:F1}%) • Отобрано: {count:N0}{notice}");
+                                        // Если в файле нет записей за сегодня (архивный снимок или выходные) -> берем хвост файла
+                                        long tailBytes = Math.Min(totalBytes, maxDocs != int.MaxValue 
+                                            ? Math.Clamp((long)maxDocs * 800, 10 * 1024 * 1024, 100 * 1024 * 1024) 
+                                            : 50 * 1024 * 1024);
+                                        startOffset = Math.Max(0, totalBytes - tailBytes);
                                     }
                                 }
-                            });
 
-                            await foreach (var doc in EventLogParser.ParseLogAsync(singleFile, dict, fileProgress, ct, _lgFilterDateFrom, _lgFilterDateTo).ConfigureAwait(false))
-                            {
-                                if (lgFilter.HasAnyCriteria && !lgFilter.Matches(doc))
-                                    continue;
-
-                                if (!channel.Writer.TryWrite(doc))
+                                var fileProgress = new InlineProgress<EventLogParser.LogReadProgress>(p =>
                                 {
-                                    await channel.Writer.WriteAsync(doc, ct).ConfigureAwait(false);
-                                }
-                            }
-
-                            UpdateProgress(100.0, $"Файлов 1/1 ({FormatFileSize(totalBytes)}) • Отобрано: {(_lgSessionCache?.TotalCount ?? _eventLogDocs.Count):N0}");
-                        }
-                    }
-                    else
-                    {
-                        // Множественные файлы (или .lgd / .json)
-                        await Parallel.ForEachAsync(lgpFiles, new ParallelOptions
-                        {
-                            MaxDegreeOfParallelism = maxDegree,
-                            CancellationToken = ct
-                        }, async (lgpFile, token) =>
-                        {
-                            long fileLength = entryByPath.TryGetValue(lgpFile, out var lgpEntry) ? lgpEntry.Length : 0;
-
-                            if (LogDiscovery.IsJsonFile(lgpFile))
-                            {
-                                await foreach (var doc in EventLogParser.ParseJsonDumpAsync(lgpFile, ct: token).ConfigureAwait(false))
-                                {
-                                    if (lgFilter.HasAnyCriteria && !lgFilter.Matches(doc))
-                                        continue;
-
-                                    if (!channel.Writer.TryWrite(doc))
-                                    {
-                                        await channel.Writer.WriteAsync(doc, token).ConfigureAwait(false);
-                                    }
-                                }
-                            }
-                            else if (lgpFile.EndsWith(".lgd", StringComparison.OrdinalIgnoreCase))
-                            {
-                                var lgdProgress = new Progress<(long Processed, long Total)>(p =>
-                                {
-                                    var pct = p.Total > 0 ? (double)p.Processed / p.Total * 100.0 : 0.0;
-                                    var count = _eventLogDocs.Count;
-                                    var notice = maxDocs == int.MaxValue && count >= 500_000 ? " • ⚠️ Режим «Все записи»" : "";
-                                    UpdateProgress(pct, $"Записей SQLite: {p.Processed:N0}/{p.Total:N0} • Отобрано: {count:N0}{notice}");
+                                    var activeRead = Math.Max(0, p.BytesRead - p.SkippedBytes);
+                                    var targetTotal = Math.Max(1, totalBytes - p.SkippedBytes);
+                                    var count = _lgSessionCache?.TotalCount ?? _eventLogDocs.Count;
+                                    var pct = Math.Clamp((double)activeRead / targetTotal * 100.0, 0.0, 100.0);
+                                    UpdateProgress(readToken, pct, $"⚡ Свежие записи (live): {FormatFileSize(activeRead)} / {FormatFileSize(targetTotal)} ({pct:F1}%) • Отобрано: {count:N0}");
                                 });
 
-                                await foreach (var doc in LgdParser.ParseLgdAsync(lgpFile, maxDocs, lgdProgress, token, _lgFilterDateFrom, _lgFilterDateTo).ConfigureAwait(false))
+                                await foreach (var doc in EventLogParser.ParseLogAsync(singleFile, dict, fileProgress, readToken, startOffset: startOffset).ConfigureAwait(false))
                                 {
                                     if (lgFilter.HasAnyCriteria && !lgFilter.Matches(doc))
                                         continue;
 
                                     if (!channel.Writer.TryWrite(doc))
                                     {
-                                        await channel.Writer.WriteAsync(doc, token).ConfigureAwait(false);
+                                        await channel.Writer.WriteAsync(doc, readToken).ConfigureAwait(false);
                                     }
                                 }
+
+                                UpdateProgress(readToken, 100.0, $"Готово • Отобрано: {(_lgSessionCache?.TotalCount ?? _eventLogDocs.Count):N0}");
+                            }
+                            // Режим 2: Высокоскоростной параллельный разбор файла на N независимых чанков (когда включен [x] АРХИВ и нет даты С)
+                            else if (loadArchiveLg && !dateFrom.HasValue && totalBytes > 100 * 1024 * 1024)
+                            {
+                                int numChunks = Math.Clamp(Environment.ProcessorCount, 4, 12);
+                                long chunkSize = totalBytes / numChunks;
+                                var chunks = Enumerable.Range(0, numChunks).Select(i => (
+                                    Index: i,
+                                    Start: i * chunkSize,
+                                    End: (i == numChunks - 1) ? long.MaxValue : (i + 1) * chunkSize
+                                )).ToList();
+
+                                var chunkBytesRead = new long[numChunks];
+                                long lastChunkTick = 0;
+
+                                await Parallel.ForEachAsync(chunks, new ParallelOptions
+                                {
+                                    MaxDegreeOfParallelism = numChunks,
+                                    CancellationToken = readToken
+                                }, async (chunk, token) =>
+                                {
+                                    var chunkProgress = new InlineProgress<EventLogParser.LogReadProgress>(p =>
+                                    {
+                                        Volatile.Write(ref chunkBytesRead[chunk.Index], Math.Max(0, p.BytesRead - chunk.Start));
+                                        var now = Stopwatch.GetTimestamp();
+                                        if ((now - Volatile.Read(ref lastChunkTick)) * 1000.0 / Stopwatch.Frequency >= 80)
+                                        {
+                                            Volatile.Write(ref lastChunkTick, now);
+                                            long curTotal = 0;
+                                            for (int j = 0; j < numChunks; j++) curTotal += Volatile.Read(ref chunkBytesRead[j]);
+                                            var count = _lgSessionCache?.TotalCount ?? _eventLogDocs.Count;
+                                            var pct = Math.Clamp((double)curTotal / totalBytes * 100.0, 0.0, 100.0);
+                                            var notice = maxDocs == int.MaxValue && count >= 500_000 ? " • ⚠️ Режим «Все записи» (кэш на SSD)" : "";
+                                            UpdateProgress(readToken, pct, $"⚡ Параллельный разбор ({numChunks} потоков): {FormatFileSize(curTotal)} / {FormatFileSize(totalBytes)} ({pct:F1}%) • Отобрано: {count:N0}{notice}");
+                                        }
+                                    });
+
+                                    await foreach (var doc in EventLogParser.ParseLogAsync(singleFile, dict, chunkProgress, token, startOffset: chunk.Start, endOffset: chunk.End).ConfigureAwait(false))
+                                    {
+                                        if (lgFilter.HasAnyCriteria && !lgFilter.Matches(doc))
+                                            continue;
+
+                                        if (!channel.Writer.TryWrite(doc))
+                                        {
+                                            await channel.Writer.WriteAsync(doc, token).ConfigureAwait(false);
+                                        }
+                                    }
+                                }).ConfigureAwait(false);
+
+                                long finalTotal = 0;
+                                for (int j = 0; j < numChunks; j++) finalTotal += Volatile.Read(ref chunkBytesRead[j]);
+                                var finalCount = _lgSessionCache?.TotalCount ?? _eventLogDocs.Count;
+                                UpdateProgress(readToken, 100.0, $"Разбор завершен ({FormatFileSize(totalBytes)}) • Отобрано: {finalCount:N0}");
                             }
                             else
                             {
-                                var fileProgress = new Progress<EventLogParser.LogReadProgress>(p =>
+                                // Обычный разбор одиночного файла (если файл небольшой или задан фильтр по дате)
+                                var fileProgress = new InlineProgress<EventLogParser.LogReadProgress>(p =>
                                 {
-                                    fileBytesRead[lgpFile] = p.BytesRead;
-                                    fileBytesSkipped[lgpFile] = p.SkippedBytes;
+                                    fileBytesRead[singleFile] = p.BytesRead;
+                                    fileBytesSkipped[singleFile] = p.SkippedBytes;
                                     var now = Stopwatch.GetTimestamp();
                                     if ((now - lastUiUpdateTick) * 1000.0 / Stopwatch.Frequency >= 80)
                                     {
                                         lastUiUpdateTick = now;
-                                        long curTotal = 0;
-                                        foreach (var v in fileBytesRead.Values) curTotal += v;
-                                        long skippedTotal = 0;
-                                        foreach (var v in fileBytesSkipped.Values) skippedTotal += v;
+                                        long curTotal = p.BytesRead;
+                                        long skippedTotal = p.SkippedBytes;
                                         long activeRead = Math.Max(0, curTotal - skippedTotal);
                                         long targetTotal = Math.Max(1, totalBytes - skippedTotal);
                                         var count = _lgSessionCache?.TotalCount ?? _eventLogDocs.Count;
@@ -1449,27 +1547,125 @@ public partial class MainWindow : Window
                                         if (skippedTotal > 0)
                                         {
                                             var pct = Math.Clamp((double)activeRead / targetTotal * 100.0, 0.0, 100.0);
-                                            UpdateProgress(pct, $"⚡ Пропущено: {FormatFileSize(skippedTotal)} • Прочитано: {FormatFileSize(activeRead)} / {FormatFileSize(targetTotal)} ({pct:F1}%) • Отобрано: {count:N0}{notice}");
+                                            UpdateProgress(readToken, pct, $"⚡ Пропущено: {FormatFileSize(skippedTotal)} • Прочитано: {FormatFileSize(activeRead)} / {FormatFileSize(targetTotal)} ({pct:F1}%) • Отобрано: {count:N0}{notice}");
                                         }
                                         else
                                         {
                                             var pct = totalBytes > 0 ? (double)curTotal / totalBytes * 100.0 : 0.0;
-                                            UpdateProgress(pct, $"{FormatFileSize(curTotal)} / {FormatFileSize(totalBytes)} ({pct:F1}%) • Отобрано: {count:N0}{notice}");
+                                            UpdateProgress(readToken, pct, $"{FormatFileSize(curTotal)} / {FormatFileSize(totalBytes)} ({pct:F1}%) • Отобрано: {count:N0}{notice}");
                                         }
                                     }
                                 });
 
-                                await foreach (var doc in EventLogParser.ParseLogAsync(lgpFile, DictFor(lgpFile), fileProgress, token, _lgFilterDateFrom, _lgFilterDateTo).ConfigureAwait(false))
+                                await foreach (var doc in EventLogParser.ParseLogAsync(singleFile, dict, fileProgress, readToken, dateFrom, dateTo).ConfigureAwait(false))
                                 {
                                     if (lgFilter.HasAnyCriteria && !lgFilter.Matches(doc))
                                         continue;
 
                                     if (!channel.Writer.TryWrite(doc))
                                     {
-                                        await channel.Writer.WriteAsync(doc, token).ConfigureAwait(false);
+                                        await channel.Writer.WriteAsync(doc, readToken).ConfigureAwait(false);
+                                    }
+                                }
+
+                                UpdateProgress(readToken, 100.0, $"Файлов 1/1 ({FormatFileSize(totalBytes)}) • Отобрано: {(_lgSessionCache?.TotalCount ?? _eventLogDocs.Count):N0}");
+                            }
+                        }
+                        catch (Exception error) when (TryRecordUnavailableFile(error, singleFile, unavailableFiles)) { }
+
+                    }
+                    else
+                    {
+                        // Множественные файлы (или .lgd / .json)
+                        await Parallel.ForEachAsync(lgpFiles, new ParallelOptions
+                        {
+                            MaxDegreeOfParallelism = maxDegree,
+                            CancellationToken = readToken
+                        }, async (lgpFile, token) =>
+                        {
+                            long fileLength = entryByPath.TryGetValue(lgpFile, out var lgpEntry) ? lgpEntry.Length : 0;
+
+                            try
+                            {
+                                if (LogDiscovery.IsJsonFile(lgpFile))
+                                {
+                                    await foreach (var doc in EventLogParser.ParseJsonDumpAsync(lgpFile, ct: token).ConfigureAwait(false))
+                                    {
+                                        if (lgFilter.HasAnyCriteria && !lgFilter.Matches(doc))
+                                            continue;
+
+                                        if (!channel.Writer.TryWrite(doc))
+                                        {
+                                            await channel.Writer.WriteAsync(doc, token).ConfigureAwait(false);
+                                        }
+                                    }
+                                }
+                                else if (lgpFile.EndsWith(".lgd", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    var lgdProgress = new InlineProgress<(long Processed, long Total)>(p =>
+                                    {
+                                        var pct = p.Total > 0 ? (double)p.Processed / p.Total * 100.0 : 0.0;
+                                        var count = _eventLogDocs.Count;
+                                        var notice = maxDocs == int.MaxValue && count >= 500_000 ? " • ⚠️ Режим «Все записи»" : "";
+                                        UpdateProgress(readToken, pct, $"Записей SQLite: {p.Processed:N0}/{p.Total:N0} • Отобрано: {count:N0}{notice}");
+                                    });
+
+                                    await foreach (var doc in LgdParser.ParseLgdAsync(lgpFile, lgFilter.HasAnyCriteria ? int.MaxValue : maxDocs, lgdProgress, token, dateFrom, dateTo).ConfigureAwait(false))
+                                    {
+                                        if (lgFilter.HasAnyCriteria && !lgFilter.Matches(doc))
+                                            continue;
+
+                                        if (!channel.Writer.TryWrite(doc))
+                                        {
+                                            await channel.Writer.WriteAsync(doc, token).ConfigureAwait(false);
+                                        }
+                                    }
+                                }
+                                else
+                                {
+                                    var fileProgress = new InlineProgress<EventLogParser.LogReadProgress>(p =>
+                                    {
+                                        fileBytesRead[lgpFile] = p.BytesRead;
+                                        fileBytesSkipped[lgpFile] = p.SkippedBytes;
+                                        var now = Stopwatch.GetTimestamp();
+                                        if ((now - lastUiUpdateTick) * 1000.0 / Stopwatch.Frequency >= 80)
+                                        {
+                                            lastUiUpdateTick = now;
+                                            long curTotal = 0;
+                                            foreach (var v in fileBytesRead.Values) curTotal += v;
+                                            long skippedTotal = 0;
+                                            foreach (var v in fileBytesSkipped.Values) skippedTotal += v;
+                                            long activeRead = Math.Max(0, curTotal - skippedTotal);
+                                            long targetTotal = Math.Max(1, totalBytes - skippedTotal);
+                                            var count = _lgSessionCache?.TotalCount ?? _eventLogDocs.Count;
+                                            var notice = maxDocs == int.MaxValue && count >= 500_000 ? " • ⚠️ Режим «Все записи» (кэш на SSD)" : "";
+
+                                            if (skippedTotal > 0)
+                                            {
+                                                var pct = Math.Clamp((double)activeRead / targetTotal * 100.0, 0.0, 100.0);
+                                                UpdateProgress(readToken, pct, $"⚡ Пропущено: {FormatFileSize(skippedTotal)} • Прочитано: {FormatFileSize(activeRead)} / {FormatFileSize(targetTotal)} ({pct:F1}%) • Отобрано: {count:N0}{notice}");
+                                            }
+                                            else
+                                            {
+                                                var pct = totalBytes > 0 ? (double)curTotal / totalBytes * 100.0 : 0.0;
+                                                UpdateProgress(readToken, pct, $"{FormatFileSize(curTotal)} / {FormatFileSize(totalBytes)} ({pct:F1}%) • Отобрано: {count:N0}{notice}");
+                                            }
+                                        }
+                                    });
+
+                                    await foreach (var doc in EventLogParser.ParseLogAsync(lgpFile, DictFor(lgpFile), fileProgress, token, dateFrom, dateTo).ConfigureAwait(false))
+                                    {
+                                        if (lgFilter.HasAnyCriteria && !lgFilter.Matches(doc))
+                                            continue;
+
+                                        if (!channel.Writer.TryWrite(doc))
+                                        {
+                                            await channel.Writer.WriteAsync(doc, token).ConfigureAwait(false);
+                                        }
                                     }
                                 }
                             }
+                            catch (Exception error) when (TryRecordUnavailableFile(error, lgpFile, unavailableFiles)) { }
 
                             var currentDone = Interlocked.Increment(ref completedFiles);
                             fileBytesRead[lgpFile] = fileLength;
@@ -1486,11 +1682,11 @@ public partial class MainWindow : Window
 
                             if (doneSkipped > 0)
                             {
-                                UpdateProgress(pct, $"Файлов {currentDone}/{lgpFiles.Count} • ⚡ Пропущено: {FormatFileSize(doneSkipped)} • Прочитано: {FormatFileSize(doneActive)} • Отобрано: {countDone:N0}");
+                                UpdateProgress(readToken, pct, $"Файлов {currentDone}/{lgpFiles.Count} • ⚡ Пропущено: {FormatFileSize(doneSkipped)} • Прочитано: {FormatFileSize(doneActive)} • Отобрано: {countDone:N0}");
                             }
                             else
                             {
-                                UpdateProgress(pct, $"Файлов {currentDone}/{lgpFiles.Count} ({FormatFileSize(doneTotal)} / {FormatFileSize(totalBytes)}) • Отобрано: {countDone:N0}");
+                                UpdateProgress(readToken, pct, $"Файлов {currentDone}/{lgpFiles.Count} ({FormatFileSize(doneTotal)} / {FormatFileSize(totalBytes)}) • Отобрано: {countDone:N0}");
                             }
                         });
                     }
@@ -1500,15 +1696,15 @@ public partial class MainWindow : Window
                 {
                     channel.Writer.Complete();
                 }
-            }, ct);
+            }, readerToken);
 
             var isUnlimitedMode = maxDocs == int.MaxValue;
-            const int maxUiPreview = 100_000;
+            const int maxUiPreview = 20_000;
             var targetUiCap = isUnlimitedMode ? maxUiPreview : maxDocs;
 
             var consumerTask = Task.Run(async () =>
             {
-                var batch = isUnlimitedMode ? new List<EventLogDoc>(20_000) : null;
+                var batch = isUnlimitedMode ? new List<EventLogDoc>(4000) : null;
                 var uiBatch = new List<EventLogDoc>(5000);
                 var lastUiTick = Stopwatch.GetTimestamp();
                 int uiAdded = 0;
@@ -1519,6 +1715,7 @@ public partial class MainWindow : Window
                     {
                         while (channel.Reader.TryRead(out var doc))
                         {
+                            ct.ThrowIfCancellationRequested();
                             if (isUnlimitedMode)
                             {
                                 batch!.Add(doc);
@@ -1532,11 +1729,11 @@ public partial class MainWindow : Window
 
                             if (!isUnlimitedMode && uiAdded >= targetUiCap)
                             {
-                                _parsingCts?.Cancel();
+                                readerCancellation.Cancel();
                                 break;
                             }
 
-                            if (isUnlimitedMode && batch!.Count >= 20_000)
+                            if (isUnlimitedMode && batch!.Count >= 4000)
                             {
                                 if (_lgSessionCache != null)
                                 {
@@ -1548,7 +1745,7 @@ public partial class MainWindow : Window
                                 {
                                     var staging = uiBatch.ToArray();
                                     uiBatch.Clear();
-                                    _ = Dispatcher.InvokeAsync(() =>
+                                    await Dispatcher.InvokeAsync(() =>
                                     {
                                         _eventLogDocs.AddRange(staging);
                                     }, System.Windows.Threading.DispatcherPriority.Background);
@@ -1558,7 +1755,7 @@ public partial class MainWindow : Window
                                 if ((now - lastUiTick) * 1000.0 / Stopwatch.Frequency >= 120)
                                 {
                                     lastUiTick = now;
-                                    _ = Dispatcher.InvokeAsync(() =>
+                                    await Dispatcher.InvokeAsync(() =>
                                     {
                                         UpdateLgCountStatus();
                                         UpdateTempSizeBadge();
@@ -1569,7 +1766,7 @@ public partial class MainWindow : Window
                             {
                                 var staging = uiBatch.ToArray();
                                 uiBatch.Clear();
-                                _ = Dispatcher.InvokeAsync(() =>
+                                await Dispatcher.InvokeAsync(() =>
                                 {
                                     _eventLogDocs.AddRange(staging);
                                     UpdateLgCountStatus();
@@ -1597,14 +1794,14 @@ public partial class MainWindow : Window
                                 {
                                     var staging = uiBatch.ToArray();
                                     uiBatch.Clear();
-                                    _ = Dispatcher.InvokeAsync(() =>
+                                    await Dispatcher.InvokeAsync(() =>
                                     {
                                         _eventLogDocs.AddRange(staging);
                                     }, System.Windows.Threading.DispatcherPriority.Background);
                                 }
 
                                 lastUiTick = now;
-                                _ = Dispatcher.InvokeAsync(() =>
+                                await Dispatcher.InvokeAsync(() =>
                                 {
                                     UpdateLgCountStatus();
                                     UpdateTempSizeBadge();
@@ -1637,27 +1834,22 @@ public partial class MainWindow : Window
                 catch (Exception)
                 {
                     // Иначе разбор навсегда встанет на заполненном канале, а окно — на ожидании обеих задач
-                    _parsingCts?.Cancel();
+                    readerCancellation.Cancel();
                     throw;
                 }
             }, ct);
 
             try
             {
-                await Task.WhenAll(workerTask, consumerTask);
+                await Task.WhenAll(workerTask.WaitAsync(readerToken), consumerTask);
             }
-            catch (OperationCanceledException) { }
+            catch (OperationCanceledException) when (readerToken.IsCancellationRequested) { }
 
-            if (_lgSessionCache != null && _lgSessionCache.TotalCount > 0)
+            if (!ct.IsCancellationRequested && discoveryIssue is { } issue)
             {
-                try
-                {
-                    // Индексы по большому кэшу строятся долго — не в потоке окна
-                    var lgCache = _lgSessionCache;
-                    await Dispatcher.InvokeAsync(() => TxtStatus.Text = "Построение индексов кэша сеанса...");
-                    await Task.Run(() => lgCache.EnsureIndexesAsync(CancellationToken.None).AsTask());
-                }
-                catch { }
+                SetJournalEmptyState(TxtLgEmptyTitle, TxtLgEmptyHint, issue.Title, issue.Hint);
+                TxtStatus.Text = $"{issue.Title} · {path}";
+                return;
             }
 
             UpdateTempSizeBadge();
@@ -1675,28 +1867,31 @@ public partial class MainWindow : Window
                 TxtStatus.Text = $"Разбор ЖР завершен. Загружено {totalLgCount:N0} записей{skippedInfo}.";
             }
 
-            if (_eventLogDocs.Count > 100_000)
-            {
-                TxtStatus.Text = $"Подготовка таблицы и фасетных фильтров для {_eventLogDocs.Count:N0} записей...";
-                await Task.Yield();
-            }
-
-            // Сортировка по активным колонкам (Direct In-Memory Sort)
-            if (_activeLgSorts.Count > 0)
+            if (!ct.IsCancellationRequested)
             {
                 if (_eventLogDocs.Count > 100_000)
-                    await Task.Run(() => SortEventLogDocs(_eventLogDocs, _activeLgSorts));
-                else
-                    SortEventLogDocs(_eventLogDocs, _activeLgSorts);
-            }
-            else
-            {
-                ApplyLgSortPreset();
-            }
+                {
+                    TxtStatus.Text = $"Подготовка таблицы и фасетных фильтров для {_eventLogDocs.Count:N0} записей...";
+                    await Task.Yield();
+                }
 
-            PopulateLgEventFilterItems();
-            PopulateLgExcludeFilterItems();
-            await PopulateLgFieldValuesAsync();
+                // Сортировка по активным колонкам (Direct In-Memory Sort)
+                if (_activeLgSorts.Count > 0)
+                {
+                    if (_eventLogDocs.Count > 100_000)
+                        await Task.Run(() => SortEventLogDocs(_eventLogDocs, _activeLgSorts));
+                    else
+                        SortEventLogDocs(_eventLogDocs, _activeLgSorts);
+                }
+                else
+                {
+                    ApplyLgSortPreset();
+                }
+
+                PopulateLgEventFilterItems();
+                PopulateLgExcludeFilterItems();
+                await PopulateLgFieldValuesAsync();
+            }
             _currentLgSnapshot = BuildLgFilterSnapshot();
             _lgCollectionView = CollectionViewSource.GetDefaultView(_eventLogDocs);
             _lgCollectionView.Filter = FilterLgDoc;
@@ -1708,7 +1903,7 @@ public partial class MainWindow : Window
             }
 
             GridLg.ItemsSource = _lgCollectionView;
-            SetLgLoadedRange(true);
+            SetLgLoadedRange(_eventLogDocs.Count > 0 && !ct.IsCancellationRequested);
             UpdateLgFilterChips();
             UpdateLgCountStatus();
             if (_eventLogDocs.Count > 0)
@@ -1716,28 +1911,19 @@ public partial class MainWindow : Window
                 GridLg.SelectedIndex = 0;
             }
 
-            if (ct.IsCancellationRequested)
-            {
-                TxtStatus.Text = $"⚠️ Парсинг остановлен пользователем! Загружено {_eventLogDocs.Count:N0} записей.";
-            }
+            ReportJournalResult(TxtLgEmptyTitle, TxtLgEmptyHint, _eventLogDocs.Count, ct.IsCancellationRequested, unavailableFiles);
         }
         catch (OperationCanceledException)
         {
-            TxtStatus.Text = $"⚠️ Парсинг остановлен пользователем. Загружено {_eventLogDocs.Count} записей.";
+            ReportJournalResult(TxtLgEmptyTitle, TxtLgEmptyHint, _eventLogDocs.Count, cancelled: true);
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"Ошибка при парсинге ЖР: {ex.Message}", "Ошибка", MessageBoxButton.OK, MessageBoxImage.Error);
-            TxtStatus.Text = "Ошибка парсинга ЖР.";
+            ShowJournalReadError(TxtLgEmptyTitle, TxtLgEmptyHint, "ЖР", ex);
         }
         finally
         {
-            HideProgress();
-            BtnParseLg.IsEnabled = true;
-            BtnCancelLg.Visibility = Visibility.Collapsed;
-            DeepGarbageCollection();
-            _parsingCts?.Dispose();
-            _parsingCts = null;
+            ReleaseJournalReader(workerTask, readerCancellation);
         }
     }
 
@@ -1754,7 +1940,7 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Переход в Telegram автора приложения (@DarkSailas).
+    /// Переход в GitHub автора приложения (@DarkSailas).
     /// </summary>
     private void TgLink_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
@@ -1762,13 +1948,13 @@ public partial class MainWindow : Window
         {
             Process.Start(new ProcessStartInfo
             {
-                FileName = "https://t.me/DarkSailas",
+                FileName = "https://github.com/DarkSailas",
                 UseShellExecute = true
             });
         }
         catch (Exception ex)
         {
-            Serilog.Log.Warning(ex, "Не удалось открыть Telegram ссылку @DarkSailas");
+            Serilog.Log.Warning(ex, "Не удалось открыть GitHub ссылку @DarkSailas");
         }
     }
 
@@ -3076,9 +3262,62 @@ public partial class MainWindow : Window
         UpdateLgCountStatus();
     }
 
+    private void ShowJournalReadError(TextBlock title, TextBlock hint, string journal, Exception error)
+    {
+        var cause = error.GetBaseException();
+        var (message, action) = cause switch
+        {
+            IOException { HResult: unchecked((int)0x8007052E) } =>
+                ("Сервер отклонил вход", "Откройте сетевую папку в Проводнике под текущей учётной записью Windows и повторите загрузку."),
+            UnauthorizedAccessException =>
+                ("Нет доступа к папке или файлу", "Проверьте права на чтение и повторите загрузку."),
+            _ => ($"Ошибка чтения {journal}", cause.Message)
+        };
+        SetJournalEmptyState(title, hint, message, action);
+        TxtStatus.Text = $"{message} · {cause.Message}";
+    }
+
+    private static void SetJournalEmptyState(TextBlock title, TextBlock hint, string message, string action)
+    {
+        title.Text = message;
+        hint.Text = action;
+    }
+
+    private void ReportJournalResult(TextBlock title, TextBlock hint, int rowCount, bool cancelled,
+        IReadOnlyDictionary<string, string>? unavailableFiles = null)
+    {
+        if (rowCount > 0)
+            SetJournalEmptyState(title, hint, "Нет записей по текущим фильтрам", "Измените условия или очистите поиск.");
+
+        if (cancelled)
+        {
+            if (rowCount == 0)
+                SetJournalEmptyState(title, hint, "Загрузка остановлена", "Нажмите «Открыть журнал», чтобы начать заново.");
+            TxtStatus.Text = $"Загрузка остановлена · Строк в таблице: {rowCount:N0}";
+        }
+        else if (unavailableFiles is { Count: > 0 })
+        {
+            var files = string.Join(", ", unavailableFiles.Take(3).Select(item => $"{Path.GetFileName(item.Key)} ({item.Value})"));
+            if (rowCount == 0)
+                SetJournalEmptyState(title, hint, "Часть журнала недоступна",
+                    $"Строк нет. Проверьте доступ к файлам или повторите чтение позже. Недоступные файлы: {unavailableFiles.Count:N0}.");
+            TxtStatus.Text = $"Строк в таблице: {rowCount:N0} · Недоступные файлы: {unavailableFiles.Count:N0} · {files}";
+        }
+        else if (rowCount == 0)
+        {
+            SetJournalEmptyState(title, hint, "Записи не найдены",
+                "Проверьте даты и фильтры, затем откройте журнал снова.");
+            TxtStatus.Text = "Загрузка завершена · Нет подходящих записей";
+        }
+    }
+
     private void SetTgLoadedRange(bool loaded)
     {
         _tgLoadedMin = _tgLoadedMax = _tgLoadedAt = null;
+        if (!loaded)
+        {
+            SetJournalEmptyState(TxtTgEmptyTitle, TxtTgEmptyHint, "Откройте ТЖ", "Укажите путь и нажмите «Открыть журнал».");
+        }
         if (loaded)
         {
             _tgLoadedAt = DateTime.Now;
@@ -3099,6 +3338,8 @@ public partial class MainWindow : Window
     private void SetLgLoadedRange(bool loaded)
     {
         _lgLoadedMin = _lgLoadedMax = _lgLoadedAt = null;
+        if (!loaded)
+            SetJournalEmptyState(TxtLgEmptyTitle, TxtLgEmptyHint, "Откройте ЖР", "Укажите путь и нажмите «Открыть журнал».");
         if (loaded)
         {
             _lgLoadedAt = DateTime.Now;
@@ -3285,7 +3526,10 @@ public partial class MainWindow : Window
             appsInc, appsEx,
             pidsInc, pidsEx,
             spidsInc, spidsEx,
-            threadsInc, threadsEx);
+            threadsInc, threadsEx)
+        {
+            FieldPredicates = LogFieldFilters<TechLogDoc>.CompileRules(TgFieldEditor?.AppliedRules)
+        };
     }
 
     private bool FilterTgDoc(object item)
@@ -3384,6 +3628,8 @@ public partial class MainWindow : Window
 
     private void BtnResetTgFilters_Click(object sender, RoutedEventArgs e)
     {
+        if (_parsingCts != null) return;
+
         var confirm = MessageBox.Show(
             this,
             "Вы действительно хотите полностью очистить таблицу Технологического Журнала?",
@@ -3396,6 +3642,7 @@ public partial class MainWindow : Window
             return;
         }
 
+        TgFieldEditor.Restore(null);
         if (TxtTgFilter != null) TxtTgFilter.Text = string.Empty;
         if (TxtTgTimeFrom != null) TxtTgTimeFrom.Text = string.Empty;
         if (TxtTgTimeTo != null) TxtTgTimeTo.Text = string.Empty;
@@ -3423,6 +3670,10 @@ public partial class MainWindow : Window
         if (BtnTgMoreChips != null) BtnTgMoreChips.IsChecked = false;
 
         _techLogDocs.Clear();
+        _techLogDocs.TrimExcess();
+        _tgSessionCache?.Dispose();
+        _tgSessionCache = null;
+        UpdateTempSizeBadge();
         SetTgLoadedRange(false);
         _activeTgSorts.Clear();
         if (GridTg?.Columns != null)
@@ -3434,10 +3685,6 @@ public partial class MainWindow : Window
         _tgCollectionView?.Refresh();
         UpdateTgCountStatus();
 
-        GC.Collect(2, GCCollectionMode.Aggressive, true, true);
-        GC.WaitForPendingFinalizers();
-        GC.Collect(2, GCCollectionMode.Aggressive, true, true);
-
         TxtStatus.Text = "Таблица Технологического Журнала очищена.";
     }
 
@@ -3445,9 +3692,9 @@ public partial class MainWindow : Window
     {
         if (TxtTgCountBadge == null) return;
         var total = _techLogDocs.Count;
-        var count = _tgCollectionView is System.Collections.ICollection col ? col.Count : total;
+        var count = _tgCollectionView is CollectionView view ? view.Count : total;
         TxtTgCountBadge.Text = $"{count:N0} записей";
-        UpdateLoadedNotice(TxtTgLoadedNotice, _tgLoadedMin, _tgLoadedMax, _tgLoadedAt, _tgFilterDateFrom, _tgFilterDateTo, "РАСПАРСИТЬ ТЖ");
+        UpdateLoadedNotice(TxtTgLoadedNotice, _tgLoadedMin, _tgLoadedMax, _tgLoadedAt, _tgFilterDateFrom, _tgFilterDateTo, "Открыть журнал");
     }
 
     #region Фильтрация и Поиск ЖР (EventLog)
@@ -3862,7 +4109,10 @@ public partial class MainWindow : Window
             usersInc, usersEx,
             appsInc, appsEx,
             metasInc, metasEx,
-            eventsInc, eventsEx);
+            eventsInc, eventsEx)
+        {
+            FieldPredicates = LogFieldFilters<EventLogDoc>.CompileRules(LgFieldEditor?.AppliedRules)
+        };
     }
 
     private bool FilterLgDoc(object item)
@@ -3972,6 +4222,8 @@ public partial class MainWindow : Window
 
     private void BtnResetLgFilters_Click(object sender, RoutedEventArgs e)
     {
+        if (_parsingCts != null) return;
+
         var confirm = MessageBox.Show(
             this,
             "Вы действительно хотите полностью очистить таблицу Журнала Регистрации?",
@@ -3984,6 +4236,7 @@ public partial class MainWindow : Window
             return;
         }
 
+        LgFieldEditor.Restore(null);
         if (TxtLgFilter != null) TxtLgFilter.Text = string.Empty;
         if (TxtLgTimeFrom != null) TxtLgTimeFrom.Text = string.Empty;
         if (TxtLgTimeTo != null) TxtLgTimeTo.Text = string.Empty;
@@ -4010,6 +4263,10 @@ public partial class MainWindow : Window
         if (BtnLgMoreChips != null) BtnLgMoreChips.IsChecked = false;
 
         _eventLogDocs.Clear();
+        _eventLogDocs.TrimExcess();
+        _lgSessionCache?.Dispose();
+        _lgSessionCache = null;
+        UpdateTempSizeBadge();
         SetLgLoadedRange(false);
         _activeLgSorts.Clear();
         if (GridLg?.Columns != null)
@@ -4020,10 +4277,6 @@ public partial class MainWindow : Window
         UpdateLgFilterChips();
         _lgCollectionView?.Refresh();
         UpdateLgCountStatus();
-
-        GC.Collect(2, GCCollectionMode.Aggressive, true, true);
-        GC.WaitForPendingFinalizers();
-        GC.Collect(2, GCCollectionMode.Aggressive, true, true);
 
         TxtStatus.Text = "Таблица Журнала Регистрации очищена.";
     }
@@ -4064,9 +4317,9 @@ public partial class MainWindow : Window
     {
         if (TxtLgCountBadge == null) return;
         var total = _eventLogDocs.Count;
-        var count = _lgCollectionView is System.Collections.ICollection col ? col.Count : total;
+        var count = _lgCollectionView is CollectionView view ? view.Count : total;
         TxtLgCountBadge.Text = $"{count:N0} записей";
-        UpdateLoadedNotice(TxtLgLoadedNotice, _lgLoadedMin, _lgLoadedMax, _lgLoadedAt, _lgFilterDateFrom, _lgFilterDateTo, "РАСПАРСИТЬ ЖР");
+        UpdateLoadedNotice(TxtLgLoadedNotice, _lgLoadedMin, _lgLoadedMax, _lgLoadedAt, _lgFilterDateFrom, _lgFilterDateTo, "Открыть журнал");
     }
 
     #endregion
@@ -5249,8 +5502,8 @@ public partial class MainWindow : Window
         if (_tgHasDateFilter)
         {
             var text = _tgFilterDateFrom.HasValue && _tgFilterDateTo.HasValue
-                ? (_tgFilterDateFrom.Value == _tgFilterDateTo.Value ? $"📅 {_tgFilterDateFrom:dd.MM.yyyy} ▼" : $"📅 {_tgFilterDateFrom:dd.MM} - {_tgFilterDateTo:dd.MM} ▼")
-                : _tgFilterDateFrom.HasValue ? $"📅 с {_tgFilterDateFrom:dd.MM} ▼" : $"📅 по {_tgFilterDateTo:dd.MM} ▼";
+                ? (_tgFilterDateFrom.Value == _tgFilterDateTo.Value ? $"{_tgFilterDateFrom:dd.MM.yyyy} ▾" : $"{_tgFilterDateFrom:dd.MM} - {_tgFilterDateTo:dd.MM} ▾")
+                : _tgFilterDateFrom.HasValue ? $"с {_tgFilterDateFrom:dd.MM} ▾" : $"по {_tgFilterDateTo:dd.MM} ▾";
 
             BtnTgCalendarMenu.Content = text;
             BtnTgCalendarMenu.Foreground = (Brush)FindResource("EmberDiode");
@@ -5258,7 +5511,7 @@ public partial class MainWindow : Window
         }
         else
         {
-            BtnTgCalendarMenu.Content = "📅 КАЛЕНДАРЬ ▼";
+            BtnTgCalendarMenu.Content = "Даты ▾";
             BtnTgCalendarMenu.Foreground = (Brush)FindResource("MidAsh");
             BtnTgCalendarMenu.BorderBrush = (Brush)FindResource("HairlineBorder");
         }
@@ -5586,8 +5839,8 @@ public partial class MainWindow : Window
         if (_lgHasDateFilter)
         {
             var text = _lgFilterDateFrom.HasValue && _lgFilterDateTo.HasValue
-                ? (_lgFilterDateFrom.Value == _lgFilterDateTo.Value ? $"📅 {_lgFilterDateFrom:dd.MM.yyyy} ▼" : $"📅 {_lgFilterDateFrom:dd.MM} - {_lgFilterDateTo:dd.MM} ▼")
-                : _lgFilterDateFrom.HasValue ? $"📅 с {_lgFilterDateFrom:dd.MM} ▼" : $"📅 по {_lgFilterDateTo:dd.MM} ▼";
+                ? (_lgFilterDateFrom.Value == _lgFilterDateTo.Value ? $"{_lgFilterDateFrom:dd.MM.yyyy} ▾" : $"{_lgFilterDateFrom:dd.MM} - {_lgFilterDateTo:dd.MM} ▾")
+                : _lgFilterDateFrom.HasValue ? $"с {_lgFilterDateFrom:dd.MM} ▾" : $"по {_lgFilterDateTo:dd.MM} ▾";
 
             BtnLgCalendarMenu.Content = text;
             BtnLgCalendarMenu.Foreground = (Brush)FindResource("EmberDiode");
@@ -5595,7 +5848,7 @@ public partial class MainWindow : Window
         }
         else
         {
-            BtnLgCalendarMenu.Content = "📅 КАЛЕНДАРЬ ▼";
+            BtnLgCalendarMenu.Content = "Даты ▾";
             BtnLgCalendarMenu.Foreground = (Brush)FindResource("MidAsh");
             BtnLgCalendarMenu.BorderBrush = (Brush)FindResource("HairlineBorder");
         }
@@ -5825,6 +6078,7 @@ public partial class MainWindow : Window
         return new TechLogFilterProfile
         {
             LogPath = TxtTgPath?.Text ?? "",
+            FieldRules = [.. TgFieldEditor.AppliedRules],
             SearchText = TxtTgFilter?.Text ?? "",
             TimeFrom = TxtTgTimeFrom?.Text ?? "",
             TimeTo = TxtTgTimeTo?.Text ?? "",
@@ -5857,6 +6111,7 @@ public partial class MainWindow : Window
 
     private void ApplyTechLogFilterProfile(TechLogFilterProfile p)
     {
+        TgFieldEditor.Restore(p.FieldRules);
         if (!string.IsNullOrWhiteSpace(p.LogPath) && TxtTgPath != null) TxtTgPath.Text = p.LogPath;
         if (TxtTgFilter != null && p.SearchText != null) TxtTgFilter.Text = p.SearchText;
         if (TxtTgTimeFrom != null && p.TimeFrom != null) TxtTgTimeFrom.Text = p.TimeFrom;
@@ -5907,6 +6162,7 @@ public partial class MainWindow : Window
         return new EventLogFilterProfile
         {
             LogPath = TxtLgPath?.Text ?? "",
+            FieldRules = [.. LgFieldEditor.AppliedRules],
             SearchText = TxtLgFilter?.Text ?? "",
             TimeFrom = TxtLgTimeFrom?.Text ?? "",
             TimeTo = TxtLgTimeTo?.Text ?? "",
@@ -5937,6 +6193,7 @@ public partial class MainWindow : Window
 
     private void ApplyEventLogFilterProfile(EventLogFilterProfile p)
     {
+        LgFieldEditor.Restore(p.FieldRules);
         if (!string.IsNullOrWhiteSpace(p.LogPath) && TxtLgPath != null) TxtLgPath.Text = p.LogPath;
         if (TxtLgFilter != null && p.SearchText != null) TxtLgFilter.Text = p.SearchText;
         if (TxtLgTimeFrom != null && p.TimeFrom != null) TxtLgTimeFrom.Text = p.TimeFrom;
@@ -6180,6 +6437,7 @@ public partial class MainWindow : Window
             if (!string.IsNullOrWhiteSpace(state.LgPath)) TxtLgPath.Text = state.LgPath;
 
             if (state.TgFilter != null) TxtTgFilter.Text = state.TgFilter;
+            TgFieldEditor.Restore(state.TgFieldRules);
             if (state.TgTimeFrom != null) TxtTgTimeFrom.Text = state.TgTimeFrom;
             if (state.TgTimeTo != null) TxtTgTimeTo.Text = state.TgTimeTo;
             SetTgDateRange(state.TgDateFrom, state.TgDateTo);
@@ -6209,7 +6467,7 @@ public partial class MainWindow : Window
                 CmbTgMinDuration.SelectedIndex = state.TgMinDurationIndex;
             if (state.TgSortIndex >= 0 && state.TgSortIndex < CmbTgSortPreset.Items.Count)
                 CmbTgSortPreset.SelectedIndex = state.TgSortIndex;
-            if (state.TgLimitIndex == 4 || state.TgLimitIndex < 0 || state.TgLimitIndex >= CmbTgLimit.Items.Count)
+            if (state.TgLimitIndex < 0 || state.TgLimitIndex >= CmbTgLimit.Items.Count)
                 CmbTgLimit.SelectedIndex = 0;
             else
                 CmbTgLimit.SelectedIndex = state.TgLimitIndex;
@@ -6224,6 +6482,7 @@ public partial class MainWindow : Window
             RestoreFieldSelections(state.TgIncludedThreads, state.TgExcludedThreads, _tgThreadItems);
 
             if (state.LgFilter != null) TxtLgFilter.Text = state.LgFilter;
+            LgFieldEditor.Restore(state.LgFieldRules);
             if (state.LgTimeFrom != null) TxtLgTimeFrom.Text = state.LgTimeFrom;
             if (state.LgTimeTo != null) TxtLgTimeTo.Text = state.LgTimeTo;
             SetLgDateRange(state.LgDateFrom, state.LgDateTo);
@@ -6251,7 +6510,7 @@ public partial class MainWindow : Window
 
             if (state.LgSortIndex >= 0 && state.LgSortIndex < CmbLgSortPreset.Items.Count)
                 CmbLgSortPreset.SelectedIndex = state.LgSortIndex;
-            if (state.LgLimitIndex == 4 || state.LgLimitIndex < 0 || state.LgLimitIndex >= CmbLgLimit.Items.Count)
+            if (state.LgLimitIndex < 0 || state.LgLimitIndex >= CmbLgLimit.Items.Count)
                 CmbLgLimit.SelectedIndex = 0;
             else
                 CmbLgLimit.SelectedIndex = state.LgLimitIndex;
@@ -6343,6 +6602,7 @@ public partial class MainWindow : Window
             {
                 TgPath = TxtTgPath.Text,
                 TgFilter = TxtTgFilter.Text,
+                TgFieldRules = [.. TgFieldEditor.AppliedRules],
                 TgTimeFrom = TxtTgTimeFrom.Text,
                 TgTimeTo = TxtTgTimeTo.Text,
                 TgDateFrom = _tgFilterDateFrom,
@@ -6373,6 +6633,7 @@ public partial class MainWindow : Window
 
                 LgPath = TxtLgPath.Text,
                 LgFilter = TxtLgFilter.Text,
+                LgFieldRules = [.. LgFieldEditor.AppliedRules],
                 LgTimeFrom = TxtLgTimeFrom.Text,
                 LgTimeTo = TxtLgTimeTo.Text,
                 LgDateFrom = _lgFilterDateFrom,
@@ -6638,6 +6899,7 @@ public sealed class GuiState
 {
     public string TgPath { get; set; } = @"C:\Logs\TGLogs";
     public string TgFilter { get; set; } = "";
+    public List<LogFieldRule> TgFieldRules { get; set; } = [];
     public string TgTimeFrom { get; set; } = "";
     public string TgTimeTo { get; set; } = "";
     public DateTime? TgDateFrom { get; set; }
@@ -6668,6 +6930,7 @@ public sealed class GuiState
 
     public string LgPath { get; set; } = @"C:\Logs\LGLogs";
     public string LgFilter { get; set; } = "";
+    public List<LogFieldRule> LgFieldRules { get; set; } = [];
     public string LgTimeFrom { get; set; } = "";
     public string LgTimeTo { get; set; } = "";
     public DateTime? LgDateFrom { get; set; }

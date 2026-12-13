@@ -24,6 +24,8 @@ public static partial class TechLogParser
     [GeneratedRegex(@"^(\d{2}):(\d{2})\.(\d+)-(\d+),([\w_]+),(\d+)", RegexOptions.Compiled)]
     private static partial Regex HeaderRegex();
 
+    internal static bool HasRecordHeader(ReadOnlySpan<char> prefix) => HeaderRegex().IsMatch(prefix);
+
     [GeneratedRegex(@"(?<!\d)(\d{2})(\d{2})(\d{2})(\d{2})(?!\d)", RegexOptions.Compiled)]
     private static partial Regex YyMmDdHhRegex();
 
@@ -139,13 +141,7 @@ public static partial class TechLogParser
         var (year, month, day, hour) = ExtractDateTime(filePath);
         var idScope = GetIdScope(processName, processId, year, month, day, hour);
 
-        await using var stream = new FileStream(
-            filePath,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete,
-            BufferSize,
-            FileOptions.SequentialScan | FileOptions.Asynchronous);
+        await using var stream = await LogFileReader.OpenAsync(filePath, BufferSize, ct).ConfigureAwait(false);
         var fileLength = stream.Length;
 
         if (startOffset >= fileLength)
@@ -162,6 +158,7 @@ public static partial class TechLogParser
         using var reader = new FastLogLineReader(stream, BufferSize);
         var blockBuilder = new StringBuilder(8192);
         var batch = new List<TechLogDoc>(Math.Min(batchSize, 10000));
+        long batchCharacters = 0;
         string? line;
         long blockStartOffset = startOffset;
         long lastReportedPos = startOffset;
@@ -177,7 +174,10 @@ public static partial class TechLogParser
 
             var doc = ParseBlock(raw, year, month, day, hour, processName, processId, filterEmptyEvents, idScope, id);
             if (doc != null)
+            {
                 batch.Add(doc);
+                batchCharacters += raw.Length;
+            }
         }
 
         // При возобновлении с середины файла пропускаем хвост события, начатого до startOffset.
@@ -217,11 +217,12 @@ public static partial class TechLogParser
 
                 blockStartOffset = reader.CurrentLineStartOffset;
 
-                if (batch.Count >= batchSize)
+                if (batch.Count >= batchSize || batchCharacters >= LogBatchLimits.MaxCharacters)
                 {
                     // Новое событие ещё не прочитано, поэтому продолжать надо с его начала.
                     await onBatchReady(batch, blockStartOffset).ConfigureAwait(false);
                     batch.Clear();
+                    batchCharacters = 0;
                 }
             }
 
@@ -311,13 +312,7 @@ public static partial class TechLogParser
 
         var (year, month, day, hour) = ExtractDateTime(filePath);
 
-        await using var stream = new FileStream(
-            filePath,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.ReadWrite,
-            BufferSize,
-            FileOptions.SequentialScan);
+        await using var stream = await LogFileReader.OpenAsync(filePath, BufferSize, ct).ConfigureAwait(false);
         var fileLength = stream.Length;
         var lastReportedPos = 0L;
 

@@ -29,13 +29,7 @@ internal static class JsonDumpReader
     {
         if (!File.Exists(jsonFilePath)) yield break;
 
-        await using var file = new FileStream(
-            jsonFilePath,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.ReadWrite,
-            FileBufferSize,
-            FileOptions.SequentialScan | FileOptions.Asynchronous);
+        await using var file = await LogFileReader.OpenAsync(jsonFilePath, FileBufferSize, ct).ConfigureAwait(false);
 
         var utf16 = await DetectUtf16Async(file, ct).ConfigureAwait(false);
         if (utf16 is not null)

@@ -1,0 +1,27 @@
+<UserControl x:Class="OneSLogExporter.Gui.LogFieldFilterEditor"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Name="Editor">
+    <UserControl.Resources>
+        <BooleanToVisibilityConverter x:Key="ShowWhenOpen"/>
+    </UserControl.Resources>
+    <Border Visibility="{Binding IsOpen, ElementName=Editor, Converter={StaticResource ShowWhenOpen}}"
+            BorderBrush="{DynamicResource HairlineBorder}" BorderThickness="0,1,0,0" Margin="0,6,0,0" Padding="0,6,0,0">
+        <StackPanel>
+            <ScrollViewer MaxHeight="180" MaxWidth="1000" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                          Width="{Binding ActualWidth, ElementName=Editor}" HorizontalAlignment="Left">
+                <StackPanel x:Name="RuleRows"/>
+            </ScrollViewer>
+            <WrapPanel>
+                <Button x:Name="AddButton" Content="Добавить условие" Click="Add_Click" Padding="8,3" Margin="0,0,6,0"/>
+                <Button x:Name="ApplyButton" Content="Применить" Click="Apply_Click" Padding="8,3" Margin="0,0,6,0"
+                        ToolTip="Применить к таблице. При следующем открытии журнала эти условия будут применены и к файлам."/>
+                <Button x:Name="ResetButton" Content="Сбросить" Click="Reset_Click" Padding="8,3"
+                        Style="{DynamicResource GhostButton}" ToolTip="Сбросить условия по полям"/>
+                <TextBlock x:Name="Feedback" Margin="8,2,0,2" VerticalAlignment="Center" TextWrapping="Wrap" MaxWidth="440"
+                           Foreground="{DynamicResource Vapor}" AutomationProperties.LiveSetting="Polite"
+                           Visibility="Collapsed"/>
+            </WrapPanel>
+        </StackPanel>
+    </Border>
+</UserControl>

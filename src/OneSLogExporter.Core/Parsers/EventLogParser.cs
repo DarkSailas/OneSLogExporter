@@ -81,13 +81,7 @@ public static partial class EventLogParser
         var fileLength = 0L;
         try { fileLength = new FileInfo(filePath).Length; } catch { }
 
-        await using var stream = new FileStream(
-            filePath,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.ReadWrite,
-            BufferSize,
-            FileOptions.SequentialScan | FileOptions.Asynchronous);
+        await using var stream = await LogFileReader.OpenAsync(filePath, BufferSize, ct).ConfigureAwait(false);
 
         using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, BufferSize);
 
@@ -385,13 +379,7 @@ public static partial class EventLogParser
         if (!File.Exists(filePath))
             return startOffset;
 
-        await using var stream = new FileStream(
-            filePath,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete,
-            BufferSize,
-            FileOptions.SequentialScan | FileOptions.Asynchronous);
+        await using var stream = await LogFileReader.OpenAsync(filePath, BufferSize, ct).ConfigureAwait(false);
 
         var fileLength = stream.Length;
         var fileName = FastStringPool.Intern(Path.GetFileName(filePath));
@@ -414,6 +402,7 @@ public static partial class EventLogParser
 
         var blockBuilder = new StringBuilder(4096);
         var batch = new List<EventLogDoc>(Math.Min(batchSize, 10000));
+        long batchCharacters = 0;
         string? line;
         var inEntry = false;
         var braceBalance = 0;
@@ -435,7 +424,10 @@ public static partial class EventLogParser
 
             var doc = ParseEntry(raw, dict, fileName, fileSize, fileSizeFormatted, filterEmptyTransactions, idScope, id);
             if (doc != null)
+            {
                 batch.Add(doc);
+                batchCharacters += raw.Length;
+            }
         }
 
         while ((line = await reader.ReadLineAsync(ct).ConfigureAwait(false)) != null)
@@ -486,10 +478,11 @@ public static partial class EventLogParser
                 ? entryStartOffset
                 : reader.LastLineTerminated ? reader.NextLineStartOffset : reader.CurrentLineStartOffset;
 
-            if (batch.Count >= batchSize)
+            if (batch.Count >= batchSize || batchCharacters >= LogBatchLimits.MaxCharacters)
             {
                 await onBatchReady(batch, safeOffset).ConfigureAwait(false);
                 batch.Clear();
+                batchCharacters = 0;
             }
 
             var now = Stopwatch.GetTimestamp();
@@ -563,13 +556,7 @@ public static partial class EventLogParser
         if (!File.Exists(filePath))
             yield break;
 
-        await using var stream = new FileStream(
-            filePath,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.ReadWrite,
-            BufferSize,
-            FileOptions.SequentialScan | FileOptions.Asynchronous);
+        await using var stream = await LogFileReader.OpenAsync(filePath, BufferSize, ct).ConfigureAwait(false);
 
         var fileLength = stream.Length;
         var fileName = FastStringPool.Intern(Path.GetFileName(filePath));

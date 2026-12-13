@@ -151,7 +151,7 @@ public sealed class TechLogWorker(
                     {
                         if (!_options.TechLog.LoadArchive)
                         {
-                            stateTracker.MarkFilePosition(filePath, fileInfo.Length, fileInfo.Length);
+                            stateTracker.MarkTextFileScanned(fileInfo, fileInfo.Length);
                             initialSkippedCount++;
                             logger.LogDebug("Файл ТЖ {FileName} ({ProcessName}_{ProcessId}): первичный запуск (LoadArchive=false). Отсечка на конец файла {Length} байт.",
                                 Path.GetFileName(filePath), processName, processId, fileInfo.Length);
@@ -167,7 +167,7 @@ public sealed class TechLogWorker(
                     }
                 }
 
-                if (!stateTracker.HasFileGrown(filePath, fileInfo.Length))
+                if (!stateTracker.HasTextFileChanged(fileInfo))
                     continue;
 
                 var lastPos = stateTracker.GetLastPosition(filePath);
@@ -219,7 +219,8 @@ public sealed class TechLogWorker(
                         Path.GetFileName(filePath), folderName, totalSavedCount, lastPos, newPos, _options.TechLog.DirectStream ? "Direct-Stream" : "TwoStage");
                 }
 
-                stateTracker.MarkFilePosition(filePath, newPos, fileInfo.Length);
+                ct.ThrowIfCancellationRequested();
+                stateTracker.MarkTextFileScanned(fileInfo, newPos);
                 await stateTracker.SaveAsync(ct).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or IOException or UnauthorizedAccessException)

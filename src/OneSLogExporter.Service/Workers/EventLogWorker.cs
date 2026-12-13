@@ -137,6 +137,7 @@ public sealed class EventLogWorker(
 
         try
         {
+            dictPath = Path.GetFullPath(dictPath);
             var lastWrite = File.GetLastWriteTimeUtc(dictPath);
             if (_dictCache.TryGetValue(dictPath, out var cached) && cached.LastWriteTime == lastWrite)
             {
@@ -235,8 +236,6 @@ public sealed class EventLogWorker(
         {
             if (ct.IsCancellationRequested) break;
 
-            var dictionary = await GetOrCreateDictionaryAsync(dictPath ?? LogDiscovery.FindEventLogDictionary(scopeDir), ct).ConfigureAwait(false);
-
             var lgpFiles = LogDiscovery.FindEventLogFiles(scopeDir, fileNameFilter).ToList();
             if (lgpFiles.Count == 0 && File.Exists(scopeDir))
             {
@@ -268,19 +267,6 @@ public sealed class EventLogWorker(
                 var trackedSize = isLgd ? GetLgdTrackedSize(fileInfo) : fileInfo.Length;
                 var walWriteTime = isLgd ? File.GetLastWriteTimeUtc(targetFilePath + "-wal") : default;
 
-                // Для .lgp файлов определяем словарь строго в каталоге конкретного файла:
-                LgfDictionary? fileDictionary = null;
-                if (!isLgd)
-                {
-                    var targetDir = Path.GetDirectoryName(targetFilePath);
-                    var companionDict = !string.IsNullOrEmpty(targetDir) ? Path.Combine(targetDir, "1Cv8.lgf") : null;
-                    var effectiveDictPath = (companionDict != null && File.Exists(companionDict))
-                        ? companionDict
-                        : (dictPath ?? LogDiscovery.FindEventLogDictionary(targetDir ?? scopeDir));
-
-                    fileDictionary = await GetOrCreateDictionaryAsync(effectiveDictPath, ct).ConfigureAwait(false);
-                }
-
                 // Если файл еще не отслеживался и LoadArchive = false -> отсечка на конец файла (только новые live-события)
                 if (!stateTracker.HasTrackedState(targetFilePath) && !_options.EventLog.LoadArchive)
                 {
@@ -303,7 +289,7 @@ public sealed class EventLogWorker(
                     {
                         if (_isFirstScan)
                         {
-                            stateTracker.MarkFilePosition(targetFilePath, fileInfo.Length, fileInfo.Length);
+                            stateTracker.MarkTextFileScanned(fileInfo, fileInfo.Length);
                             await stateTracker.SaveAsync(ct).ConfigureAwait(false);
                             logger.LogInformation("Файл ЖР {FileName}: первичный запуск (LoadArchive=false). Установлена отсечка на конец файла {Length} байт (выгружаются только новые live-события).", fileName, fileInfo.Length);
                             continue;
@@ -320,7 +306,10 @@ public sealed class EventLogWorker(
                 // После checkpoint SQLite пишет WAL с начала, и суммарный размер может не измениться — смотрим и время записи WAL.
                 var walChanged = isLgd
                     && (!_lgdWalWriteTimes.TryGetValue(targetFilePath, out var seenWal) || seenWal != walWriteTime);
-                if (!stateTracker.HasFileGrown(targetFilePath, trackedSize) && !walChanged)
+                var changed = isLgd
+                    ? walChanged || stateTracker.HasFileGrown(targetFilePath, trackedSize)
+                    : stateTracker.HasTextFileChanged(fileInfo);
+                if (!changed)
                 {
                     logger.LogDebug("Файл ЖР {FileName} без изменений, пропускаем.", fileName);
                     continue;
@@ -381,9 +370,15 @@ public sealed class EventLogWorker(
                 else
                 {
                     logger.LogInformation("Инкрементальная обработка файла Журнала Регистрации {FileName} со смещения {LastPos} байт (True Chunking)...", fileName, lastPos);
+                    var targetDir = Path.GetDirectoryName(targetFilePath);
+                    var companionDict = string.IsNullOrEmpty(targetDir) ? null : Path.Combine(targetDir, "1Cv8.lgf");
+                    var effectiveDictPath = companionDict is not null && File.Exists(companionDict)
+                        ? companionDict
+                        : dictPath ?? LogDiscovery.FindEventLogDictionary(targetDir ?? scopeDir);
+                    var fileDictionary = await GetOrCreateDictionaryAsync(effectiveDictPath, ct).ConfigureAwait(false);
                     newPos = await EventLogParser.ParseLogFromOffsetChunkedAsync(
                         targetFilePath,
-                        fileDictionary ?? dictionary,
+                        fileDictionary,
                         lastPos,
                         async (batch, resumeOffset) =>
                         {
@@ -411,7 +406,11 @@ public sealed class EventLogWorker(
                         fileName, totalSavedCount, isLgd ? "rowID" : "байт", lastPos, newPos, _options.EventLog.DirectStream ? "Direct-Stream" : "TwoStage");
                 }
 
-                stateTracker.MarkFilePosition(targetFilePath, newPos, trackedSize);
+                ct.ThrowIfCancellationRequested();
+                if (isLgd)
+                    stateTracker.MarkFilePosition(targetFilePath, newPos, trackedSize);
+                else
+                    stateTracker.MarkTextFileScanned(fileInfo, newPos);
                 await stateTracker.SaveAsync(CancellationToken.None).ConfigureAwait(false);
                 if (isLgd)
                     _lgdWalWriteTimes[targetFilePath] = walWriteTime;

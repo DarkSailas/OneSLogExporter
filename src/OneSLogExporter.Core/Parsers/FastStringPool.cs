@@ -44,7 +44,8 @@ public static class FastStringPool
     {
         if (string.IsNullOrEmpty(value)) return string.Empty;
         if (value.Length > 256) return value; // Длинные тексты не интернируем
-        if (Pool.Count >= MaxPoolCapacity && !Pool.ContainsKey(value)) return value;
+        if (Pool.TryGetValue(value, out var existing)) return existing;
+        if (Pool.Count >= MaxPoolCapacity) return value;
         return Pool.GetOrAdd(value, static v => v);
     }
 
@@ -53,17 +54,7 @@ public static class FastStringPool
     /// </summary>
     public static string Intern(ReadOnlySpan<char> span)
     {
-        if (span.IsEmpty) return string.Empty;
-        if (span.Length > 256) return span.ToString();
-
-        if (Pool.Count >= MaxPoolCapacity)
-        {
-            var str = span.ToString();
-            return Pool.TryGetValue(str, out var existing) ? existing : str;
-        }
-
-        var strNew = span.ToString();
-        return Pool.GetOrAdd(strNew, static v => v);
+        return span.IsEmpty ? string.Empty : Intern(span.ToString());
     }
 
     /// <summary>

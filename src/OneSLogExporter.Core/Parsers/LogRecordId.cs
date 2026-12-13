@@ -36,12 +36,19 @@ public static class LogRecordId
             len += Encoding.UTF8.GetBytes(block, buffer[len..]);
 
             // Убираем '\r' на месте: id не должен зависеть от стиля переводов строк.
+            var remaining = buffer[..len];
+            var carriageReturn = remaining.IndexOf((byte)'\r');
             int write = 0;
-            for (int read = 0; read < len; read++)
+            while (carriageReturn >= 0)
             {
-                byte b = buffer[read];
-                if (b != (byte)'\r') buffer[write++] = b;
+                remaining[..carriageReturn].CopyTo(buffer[write..]);
+                write += carriageReturn;
+                remaining = remaining[(carriageReturn + 1)..];
+                carriageReturn = remaining.IndexOf((byte)'\r');
             }
+
+            remaining.CopyTo(buffer[write..]);
+            write += remaining.Length;
 
             Span<byte> hash = stackalloc byte[SHA256.HashSizeInBytes];
             SHA256.HashData(buffer[..write], hash);

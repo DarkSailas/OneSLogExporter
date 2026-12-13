@@ -110,7 +110,8 @@ public sealed class JsonLogTransporter
 
                 using var reader = new FastLogLineReader(fs, 65536);
 
-                var batch = new List<EventLogDoc>(batchSize);
+                var batch = new List<EventLogDoc>(Math.Min(batchSize, 10000));
+                long batchCharacters = 0;
                 var batchStartOffset = lastPos;
                 var isFirstLineAfterSeek = lastPos > 0;
                 string? line;
@@ -134,6 +135,7 @@ public sealed class JsonLogTransporter
                             isFirstLineAfterSeek = false;
                             reader.Reset(0);
                             batch.Clear();
+                            batchCharacters = 0;
                             continue;
                         }
 
@@ -160,16 +162,18 @@ public sealed class JsonLogTransporter
                             batchStartOffset = reader.CurrentLineStartOffset;
                         }
                         batch.Add(doc);
+                        batchCharacters += span.Length;
                     }
 
-                    if (batch.Count >= batchSize)
+                    if (batch.Count >= batchSize || batchCharacters >= LogBatchLimits.MaxCharacters)
                     {
-                        var nextOffset = reader.CurrentLineStartOffset;
+                        var nextOffset = reader.NextLineStartOffset;
                         var count = batch.Count;
                         await TrySendEventLogBatchWithDeadLetterAsync(
                             batch, file, fileName, batchStartOffset, nextOffset, fileInfo.Length, fileInfo.LastWriteTimeUtc, fileInfo.CreationTimeUtc, ct).ConfigureAwait(false);
                         transportedCount += count;
                         batch.Clear();
+                        batchCharacters = 0;
                     }
                 }
 
@@ -177,14 +181,14 @@ public sealed class JsonLogTransporter
                 {
                     var count = batch.Count;
                     await TrySendEventLogBatchWithDeadLetterAsync(
-                        batch, file, fileName, batchStartOffset, fs.Length, fileInfo.Length, fileInfo.LastWriteTimeUtc, fileInfo.CreationTimeUtc, ct).ConfigureAwait(false);
+                        batch, file, fileName, batchStartOffset, reader.NextLineStartOffset, fileInfo.Length, fileInfo.LastWriteTimeUtc, fileInfo.CreationTimeUtc, ct).ConfigureAwait(false);
                     transportedCount += count;
                     batch.Clear();
                 }
 
                 if (!ct.IsCancellationRequested)
                 {
-                    _stateTracker.MarkFilePosition(file, fs.Length, fileInfo.Length, fileInfo.LastWriteTimeUtc, fileInfo.CreationTimeUtc);
+                    _stateTracker.MarkFilePosition(file, reader.NextLineStartOffset, fileInfo.Length, fileInfo.LastWriteTimeUtc, fileInfo.CreationTimeUtc);
                     await _stateTracker.SaveAsync(ct).ConfigureAwait(false);
                 }
 
@@ -276,7 +280,8 @@ public sealed class JsonLogTransporter
 
                 using var reader = new FastLogLineReader(fs, 65536);
 
-                var batch = new List<TechLogDoc>(batchSize);
+                var batch = new List<TechLogDoc>(Math.Min(batchSize, 10000));
+                long batchCharacters = 0;
                 var batchStartOffset = lastPos;
                 var isFirstLineAfterSeek = lastPos > 0;
                 string? line;
@@ -300,6 +305,7 @@ public sealed class JsonLogTransporter
                             isFirstLineAfterSeek = false;
                             reader.Reset(0);
                             batch.Clear();
+                            batchCharacters = 0;
                             continue;
                         }
 
@@ -326,16 +332,18 @@ public sealed class JsonLogTransporter
                             batchStartOffset = reader.CurrentLineStartOffset;
                         }
                         batch.Add(doc);
+                        batchCharacters += span.Length;
                     }
 
-                    if (batch.Count >= batchSize)
+                    if (batch.Count >= batchSize || batchCharacters >= LogBatchLimits.MaxCharacters)
                     {
-                        var nextOffset = reader.CurrentLineStartOffset;
+                        var nextOffset = reader.NextLineStartOffset;
                         var count = batch.Count;
                         await TrySendTechLogBatchWithDeadLetterAsync(
                             batch, file, fileName, batchStartOffset, nextOffset, fileInfo.Length, fileInfo.LastWriteTimeUtc, fileInfo.CreationTimeUtc, ct).ConfigureAwait(false);
                         transportedCount += count;
                         batch.Clear();
+                        batchCharacters = 0;
                     }
                 }
 
@@ -343,14 +351,14 @@ public sealed class JsonLogTransporter
                 {
                     var count = batch.Count;
                     await TrySendTechLogBatchWithDeadLetterAsync(
-                        batch, file, fileName, batchStartOffset, fs.Length, fileInfo.Length, fileInfo.LastWriteTimeUtc, fileInfo.CreationTimeUtc, ct).ConfigureAwait(false);
+                        batch, file, fileName, batchStartOffset, reader.NextLineStartOffset, fileInfo.Length, fileInfo.LastWriteTimeUtc, fileInfo.CreationTimeUtc, ct).ConfigureAwait(false);
                     transportedCount += count;
                     batch.Clear();
                 }
 
                 if (!ct.IsCancellationRequested)
                 {
-                    _stateTracker.MarkFilePosition(file, fs.Length, fileInfo.Length, fileInfo.LastWriteTimeUtc, fileInfo.CreationTimeUtc);
+                    _stateTracker.MarkFilePosition(file, reader.NextLineStartOffset, fileInfo.Length, fileInfo.LastWriteTimeUtc, fileInfo.CreationTimeUtc);
                     await _stateTracker.SaveAsync(ct).ConfigureAwait(false);
                 }
 

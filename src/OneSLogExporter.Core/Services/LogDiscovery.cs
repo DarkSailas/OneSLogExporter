@@ -1,9 +1,13 @@
+using OneSLogExporter.Core.Parsers;
+
 namespace OneSLogExporter.Core.Services;
 
 /// <summary>
 /// Файл ЖР, найденный при обходе: размер и время изменения из листинга каталога, словарь 1Cv8.lgf своей базы.
 /// </summary>
 public sealed record EventLogFileEntry(string FilePath, long Length, DateTime LastWriteTime, string? DictionaryPath);
+
+public sealed record TechLogFileEntry(string FilePath, string ProcessName, string ProcessId, long Length);
 
 /// <summary>
 /// Универсальный сервис гибкого поиска файлов логов 1С (Журнала Регистрации и Технологического Журнала),
@@ -23,6 +27,12 @@ public static class LogDiscovery
         IgnoreInaccessible = true,
         RecurseSubdirectories = false,
         MatchCasing = MatchCasing.CaseInsensitive
+    };
+
+    private static readonly EnumerationOptions JournalDirectoryOptions = new()
+    {
+        AttributesToSkip = 0,
+        IgnoreInaccessible = false
     };
 
     /// <summary>
@@ -115,16 +125,122 @@ public static class LogDiscovery
         }
     }
 
+    public static IEnumerable<TechLogFileEntry> FindTechLogFileEntries(string rootPath, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        FileAttributes attributes;
+        try
+        {
+            attributes = File.GetAttributes(rootPath);
+        }
+        catch (FileNotFoundException) { yield break; }
+        catch (DirectoryNotFoundException) { yield break; }
+
+        if ((attributes & FileAttributes.Directory) == 0)
+        {
+            var file = new FileInfo(rootPath);
+            var (name, id) = IsJsonFile(rootPath) ? ("dump", "") : ParseProcessInfo(rootPath, isFile: true);
+            ct.ThrowIfCancellationRequested();
+            yield return new TechLogFileEntry(rootPath, name, id, ReadLength(file));
+            yield break;
+        }
+
+        // Учитываем приоритет форматов за один проход по каталогам.
+        var files = new List<FileInfo>();
+        var textFiles = new List<FileInfo>();
+        var dumps = new List<FileInfo>();
+
+        var pending = new Stack<(DirectoryInfo Directory, int Links, bool IsRoot)>();
+        pending.Push((new DirectoryInfo(rootPath), 0, true));
+        while (pending.TryPop(out var node))
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                foreach (var item in node.Directory.EnumerateFileSystemInfos("*", JournalDirectoryOptions))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (item is DirectoryInfo directory)
+                    {
+                        var isLink = (directory.Attributes & FileAttributes.ReparsePoint) != 0;
+                        if (!isLink || node.Links < MaxLinkDepth)
+                            pending.Push((directory, node.Links + (isLink ? 1 : 0), false));
+                    }
+                    else if (item is FileInfo file)
+                    {
+                        var extension = Path.GetExtension(file.Name.AsSpan());
+                        if (extension.Equals(".log", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (!IsClusterRegistrySegment(file) || HasTechLogHeader(file))
+                                files.Add(file);
+                        }
+                        else if (files.Count == 0)
+                        {
+                            if (extension.Equals(".txt", StringComparison.OrdinalIgnoreCase))
+                                textFiles.Add(file);
+                            else if (IsJsonFile(file.Name))
+                                dumps.Add(file);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex) when (!node.IsRoot && (ex is IOException or UnauthorizedAccessException)) { }
+        }
+
+        var selected = files.Count > 0 ? files : textFiles.Count > 0 ? textFiles : dumps;
+        foreach (var file in selected)
+        {
+            ct.ThrowIfCancellationRequested();
+            var (name, id) = ParseProcessInfo(file.FullName, isFile: true);
+            yield return new TechLogFileEntry(file.FullName, name, id, ReadLength(file));
+        }
+
+        static long ReadLength(FileInfo file)
+        {
+            try { return file.Length; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return 0; }
+        }
+    }
+
+    private static bool HasTechLogHeader(FileInfo file)
+    {
+        try
+        {
+            using var stream = file.Open(FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream);
+            Span<char> prefix = stackalloc char[256];
+            var count = reader.Read(prefix);
+            return TechLogParser.HasRecordHeader(prefix[..count]);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+    }
+
+    private static bool IsClusterRegistrySegment(FileInfo file)
+    {
+        var stem = Path.GetFileNameWithoutExtension(file.Name.AsSpan());
+        if (stem.Length != 8 || stem.IndexOfAnyExceptInRange('0', '9') >= 0 ||
+            DateTime.TryParseExact(stem, "yyMMddHH", System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.None, out _))
+            return false;
+
+        // Сегменты реестра кластера 1С имеют порядковые номера вместо времени ТЖ.
+        return System.Text.RegularExpressions.Regex.IsMatch(file.FullName.Replace(Path.DirectorySeparatorChar, '/'), @"(?:^|/)reg_[0-9]+/",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+    }
+
     /// <summary>
     /// Извлечение имени процесса и ID процесса из пути к файлу или каталогу.
     /// Анализирует имя файла, имя родительской папки и цепочку предков.
     /// </summary>
-    public static (string ProcessName, string ProcessId) ParseProcessInfo(string path)
+    public static (string ProcessName, string ProcessId) ParseProcessInfo(string path) =>
+        ParseProcessInfo(path, File.Exists(path));
+
+    private static (string ProcessName, string ProcessId) ParseProcessInfo(string path, bool isFile)
     {
         if (string.IsNullOrWhiteSpace(path)) return ("rphost", "");
 
         // 1. Проверяем имя файла (например "rphost_1234_26083114.log", "rphost_1234.log")
-        if (File.Exists(path) || path.Contains('.'))
+        if (isFile || path.Contains('.'))
         {
             var fileName = Path.GetFileNameWithoutExtension(path);
             var fileMatch = System.Text.RegularExpressions.Regex.Match(
@@ -139,7 +255,7 @@ public static class LogDiscovery
         }
 
         // 2. Проверяем каталог файла или переданный каталог
-        var currentDir = File.Exists(path) ? Path.GetDirectoryName(path) : path;
+        var currentDir = isFile ? Path.GetDirectoryName(path) : path;
         var depth = 0;
 
         while (!string.IsNullOrEmpty(currentDir) && depth < 4)
@@ -427,7 +543,12 @@ public static class LogDiscovery
         ct.ThrowIfCancellationRequested();
         if (string.IsNullOrWhiteSpace(rootPath)) return [];
 
-        if (File.Exists(rootPath))
+        FileAttributes attributes;
+        try { attributes = File.GetAttributes(rootPath); }
+        catch (FileNotFoundException) { return []; }
+        catch (DirectoryNotFoundException) { return []; }
+
+        if ((attributes & FileAttributes.Directory) == 0)
         {
             if (IsJsonFile(rootPath))
                 return [CreateSingleEntry(rootPath, null)];
@@ -450,7 +571,7 @@ public static class LogDiscovery
             return [CreateSingleEntry(rootPath, FindEventLogDictionary(rootPath))];
         }
 
-        return Directory.Exists(rootPath) ? ScanEventLogDirectory(rootPath, progress, ct) : [];
+        return ScanEventLogDirectory(rootPath, progress, ct);
     }
 
     private static EventLogFileEntry CreateSingleEntry(string filePath, string? dictionaryPath)
@@ -497,7 +618,7 @@ public static class LogDiscovery
 
                 try
                 {
-                    foreach (var item in new DirectoryInfo(dir).EnumerateFileSystemInfos("*", SafeTopOnlyOptions))
+                    foreach (var item in new DirectoryInfo(dir).EnumerateFileSystemInfos("*", JournalDirectoryOptions))
                     {
                         if (ct.IsCancellationRequested) return;
 
@@ -528,8 +649,7 @@ public static class LogDiscovery
                         }
                     }
                 }
-                catch (IOException) { }
-                catch (UnauthorizedAccessException) { }
+                catch (Exception ex) when (depth != 0 && (ex is IOException or UnauthorizedAccessException)) { }
 
                 // У базы журнал лежит в 1Cv8Log; соседние каталоги (индексы, служебные данные) не просматриваем
                 if (logDir is not null)

@@ -77,6 +77,39 @@ public sealed class StateTrackerTests : IDisposable
     }
 
     [Fact]
+    public async Task HasTextFileChanged_TracksTailSeparatelyFromCommittedPosition()
+    {
+        var path = _tempFile + ".lgp";
+        try
+        {
+            await File.WriteAllTextAsync(path, "incomplete");
+            var snapshot = new FileInfo(path);
+            var tracker = new StateTracker(_tempFile);
+            tracker.MarkFilePosition(path, 3, snapshot.Length);
+            tracker.HasTextFileChanged(snapshot).Should().BeTrue();
+
+            tracker.MarkTextFileScanned(snapshot, 3);
+            await tracker.SaveAsync();
+            var restored = new StateTracker(_tempFile);
+            await restored.LoadAsync();
+            restored.HasTextFileChanged(new FileInfo(path)).Should().BeFalse();
+            restored.GetLastPosition(path).Should().Be(3);
+
+            await File.WriteAllTextAsync(path, "same size!");
+            File.SetLastWriteTimeUtc(path, snapshot.LastWriteTimeUtc.AddSeconds(5));
+            restored.HasTextFileChanged(new FileInfo(path)).Should().BeTrue();
+
+            await File.AppendAllTextAsync(path, " more");
+            File.SetLastWriteTimeUtc(path, snapshot.LastWriteTimeUtc);
+            restored.HasTextFileChanged(new FileInfo(path)).Should().BeTrue();
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
     public void HasFileGrown_ForLgd_ShouldCheckPhysicalSizeChange()
     {
         // Arrange

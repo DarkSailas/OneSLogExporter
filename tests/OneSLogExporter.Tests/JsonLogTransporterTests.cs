@@ -183,11 +183,68 @@ public sealed class JsonLogTransporterTests : IDisposable
         updatedPos.Should().Be(newLength);
     }
 
-    private sealed class MockSuccessHttpHandler : HttpMessageHandler
+    [Fact]
+    public async Task JsonLogTransporter_WhenNextBatchFails_ShouldResumeAfterLastDeliveredLine()
     {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        var filePath = Path.Combine(_evDumpDir, "data_evlog_1.json");
+        var lines = Enumerable.Range(1, 1001)
+            .Select(i => JsonSerializer.Serialize(new EventLogDoc
+            {
+                Id = $"doc{i}",
+                Event = "Event",
+                Date = new DateTime(2026, 9, 14, 8, 0, 0, DateTimeKind.Utc),
+                DateFormatted = "2026-09-14 08:00:00"
+            }, LogJsonContext.Compact.EventLogDoc))
+            .ToArray();
+        await File.WriteAllLinesAsync(filePath, lines);
+        var firstBatchEnd = lines.Take(1000)
+            .Sum(line => (long)System.Text.Encoding.UTF8.GetByteCount(line + Environment.NewLine));
+
+        var options = new ExporterOptions
         {
-            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK));
+            FileDump = new FileDumpSettings { EventLogDirectoryPath = _evDumpDir, EventLogEnabled = true },
+            ClickHouse = new ClickHouseSettings
+            {
+                EventLogEnabled = true,
+                ServerUrl = "http://localhost:8123",
+                BulkBatchSize = 1000
+            }
+        };
+        var stateTracker = new StateTracker(_stateFile);
+        var handler = new MockSuccessHttpHandler(failInsert: 2);
+        using var httpClient = new HttpClient(handler);
+        var transporter = new JsonLogTransporter(
+            new ElasticPublisher(options.Elastic, NullLogger<ElasticPublisher>.Instance),
+            new ClickHousePublisher(options.ClickHouse, NullLogger<ClickHousePublisher>.Instance, httpClient),
+            stateTracker,
+            options,
+            NullLogger<JsonLogTransporter>.Instance);
+
+        await transporter.TransportEventLogsAsync();
+        stateTracker.GetLastPosition(filePath).Should().Be(firstBatchEnd);
+
+        await transporter.TransportEventLogsAsync();
+        handler.InsertSizes.Should().Equal(1000, 1, 1);
+        stateTracker.GetLastPosition(filePath).Should().Be(new FileInfo(filePath).Length);
+    }
+
+    private sealed class MockSuccessHttpHandler(int failInsert = -1) : HttpMessageHandler
+    {
+        public List<int> InsertSizes { get; } = [];
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.Content?.Headers.ContentType?.MediaType == "application/x-ndjson")
+            {
+                var payload = await request.Content.ReadAsStringAsync(cancellationToken);
+                InsertSizes.Add(payload.Count(character => character == '\n'));
+                if (InsertSizes.Count == failInsert)
+                {
+                    return new HttpResponseMessage(System.Net.HttpStatusCode.BadRequest);
+                }
+            }
+
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK);
         }
     }
 }

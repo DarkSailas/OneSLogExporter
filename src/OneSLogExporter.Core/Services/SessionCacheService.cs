@@ -90,8 +90,8 @@ public sealed class SessionCacheService : IAsyncDisposable, IDisposable
         cmd.CommandText = """
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = OFF;
-            PRAGMA temp_store = MEMORY;
-            PRAGMA cache_size = -131072;
+            PRAGMA temp_store = FILE;
+            PRAGMA cache_size = -32768;
             PRAGMA locking_mode = NORMAL;
             """;
         cmd.ExecuteNonQuery();
@@ -175,7 +175,7 @@ public sealed class SessionCacheService : IAsyncDisposable, IDisposable
     }
 
     /// <summary>
-    /// Однократное фоновое построение вторичных индексов после завершения массовой загрузки логов.
+    /// Индекс для потокового экспорта кэша в хронологическом порядке.
     /// </summary>
     public async ValueTask EnsureIndexesAsync(CancellationToken ct = default)
     {
@@ -185,18 +185,12 @@ public sealed class SessionCacheService : IAsyncDisposable, IDisposable
         {
             cmd.CommandText = """
                 CREATE INDEX IF NOT EXISTS idx_el_date ON event_logs(date);
-                CREATE INDEX IF NOT EXISTS idx_el_importance ON event_logs(importance);
-                CREATE INDEX IF NOT EXISTS idx_el_event ON event_logs(event);
-                CREATE INDEX IF NOT EXISTS idx_el_user ON event_logs(user);
                 """;
         }
         else
         {
             cmd.CommandText = """
                 CREATE INDEX IF NOT EXISTS idx_tl_date ON tech_logs(date);
-                CREATE INDEX IF NOT EXISTS idx_tl_event ON tech_logs(event);
-                CREATE INDEX IF NOT EXISTS idx_tl_duration ON tech_logs(duration);
-                CREATE INDEX IF NOT EXISTS idx_tl_user ON tech_logs(user);
                 """;
         }
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
@@ -251,7 +245,7 @@ public sealed class SessionCacheService : IAsyncDisposable, IDisposable
 
         foreach (var doc in batch)
         {
-            if (ct.IsCancellationRequested) break;
+            ct.ThrowIfCancellationRequested();
 
             pId.Value = doc.Id;
             pDate.Value = doc.Date.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
@@ -346,7 +340,7 @@ public sealed class SessionCacheService : IAsyncDisposable, IDisposable
 
         foreach (var doc in batch)
         {
-            if (ct.IsCancellationRequested) break;
+            ct.ThrowIfCancellationRequested();
 
             pId.Value = doc.Id;
             pDate.Value = doc.Date.ToString("yyyy-MM-dd HH:mm:ss.ffffff", CultureInfo.InvariantCulture);

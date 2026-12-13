@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Unicode;
@@ -65,8 +64,8 @@ public sealed class StateTracker
             {
                 try
                 {
-                    var json = await File.ReadAllTextAsync(_stateFilePath, ct).ConfigureAwait(false);
-                    var loaded = JsonSerializer.Deserialize<Dictionary<string, FileState>>(json, JsonOptions);
+                    await using var fs = new FileStream(_stateFilePath, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, useAsync: true);
+                    var loaded = await JsonSerializer.DeserializeAsync<Dictionary<string, FileState>>(fs, JsonOptions, ct).ConfigureAwait(false);
                     if (loaded != null)
                     {
                         foreach (var (key, value) in loaded)
@@ -102,7 +101,6 @@ public sealed class StateTracker
         {
             // Снимок словаря гарантирует безопасную сериализацию при параллельной модификации другими воркерами
             var snapshot = new Dictionary<string, FileState>(_processedFiles, StringComparer.OrdinalIgnoreCase);
-            var json = JsonSerializer.Serialize(snapshot, JsonOptions);
 
             var dir = Path.GetDirectoryName(_stateFilePath);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
@@ -110,7 +108,7 @@ public sealed class StateTracker
             var tempPath = _stateFilePath + ".tmp";
             await using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 4096, useAsync: true))
             {
-                await fs.WriteAsync(Encoding.UTF8.GetBytes(json), ct).ConfigureAwait(false);
+                await JsonSerializer.SerializeAsync(fs, snapshot, JsonOptions, ct).ConfigureAwait(false);
                 // Данные на диске до переименования: иначе при сбое питания можно получить пустой файл состояния.
                 fs.Flush(flushToDisk: true);
             }
@@ -178,6 +176,21 @@ public sealed class StateTracker
 
         return currentSize > state.LastPosition;
     }
+
+    // LastPosition может отставать от размера, если последняя запись ещё не дописана.
+    public bool HasTextFileChanged(FileInfo file)
+    {
+        var state = GetFileState(file.FullName);
+        if (state?.LastWriteTimeUtc is null || state.CreationTimeUtc is null)
+            return HasFileGrown(file.FullName, file.Length);
+
+        return file.Length != state.LastKnownSize
+            || file.LastWriteTimeUtc != state.LastWriteTimeUtc
+            || file.CreationTimeUtc != state.CreationTimeUtc;
+    }
+
+    public void MarkTextFileScanned(FileInfo file, long lastPosition) =>
+        MarkFilePosition(file.FullName, lastPosition, file.Length, file.LastWriteTimeUtc, file.CreationTimeUtc);
 
     /// <summary>
     /// Отметка байтового смещения файла как успешно обработанного.

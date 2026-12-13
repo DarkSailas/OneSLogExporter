@@ -48,6 +48,7 @@ public sealed class FilterProfile
 public sealed class TechLogFilterProfile
 {
     public string? LogPath { get; set; }
+    public List<LogFieldRule> FieldRules { get; set; } = [];
     public string SearchText { get; set; } = "";
     public string TimeFrom { get; set; } = "";
     public string TimeTo { get; set; } = "";
@@ -85,6 +86,7 @@ public sealed class TechLogFilterProfile
 public sealed class EventLogFilterProfile
 {
     public string? LogPath { get; set; }
+    public List<LogFieldRule> FieldRules { get; set; } = [];
     public string SearchText { get; set; } = "";
     public string TimeFrom { get; set; } = "";
     public string TimeTo { get; set; } = "";
@@ -139,4 +141,18 @@ public sealed class AppSettingsProfile
     public string? ClickHouseTechLogTable { get; set; }
     public string? ClickHouseEventLogTable { get; set; }
     public int ClickHouseBatchSize { get; set; } = 5000;
+}
+
+public sealed record LogFieldRule(string Field, LogFieldOperation Operation, string Value, string? Key = null);
+
+public enum LogFieldOperation
+{
+    Contains,
+    Equals,
+    NotContains,
+    NotEquals,
+    AtLeast,
+    AtMost,
+    Empty,
+    NotEmpty
 }

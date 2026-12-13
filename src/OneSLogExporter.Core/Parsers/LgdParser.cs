@@ -754,7 +754,8 @@ public static class LgdParser
             DataSource = lgdFilePath,
             Mode = SqliteOpenMode.ReadOnly,
             Cache = SqliteCacheMode.Private,
-            Pooling = false
+            Pooling = false,
+            DefaultTimeout = 3
         }.ToString();
 
     private static async Task ConfigureConnectionAsync(SqliteConnection connection, CancellationToken ct)

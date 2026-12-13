@@ -41,12 +41,14 @@ public sealed class TgFilterSnapshot
     public HashSet<string>? ThreadsInc { get; }
     public HashSet<string>? ThreadsEx { get; }
 
-    public bool HasAnyCriteria { get; }
+    private bool HasLegacyCriteria { get; }
+    public Func<TechLogDoc, bool>[] FieldPredicates { private get; init; } = [];
+    public bool HasAnyCriteria => HasLegacyCriteria || FieldPredicates.Length > 0;
 
     public TgFilterSnapshot()
     {
         SearchTokens = [];
-        HasAnyCriteria = false;
+        HasLegacyCriteria = false;
     }
 
     public TgFilterSnapshot(
@@ -102,7 +104,7 @@ public sealed class TgFilterSnapshot
         ThreadsInc = threadsInc;
         ThreadsEx = threadsEx;
 
-        HasAnyCriteria = SearchTokens.Length > 0
+        HasLegacyCriteria = SearchTokens.Length > 0
             || EventIndex > 0
             || (ExcludedEvents != null && ExcludedEvents.Count > 0)
             || IncRunning || IncCompleted || ExRunning || ExCompleted
@@ -119,6 +121,10 @@ public sealed class TgFilterSnapshot
 
     public bool Matches(TechLogDoc doc)
     {
+        foreach (var matchesField in FieldPredicates)
+        {
+            if (!matchesField(doc)) return false;
+        }
         // 1. Поисковый запрос с поддержкой отрицаний '!' и '-'
         if (SearchTokens.Length > 0)
         {
@@ -283,12 +289,14 @@ public sealed class LgFilterSnapshot
 
     public bool HasIncLevel => IncError || IncWarn || IncInfo || IncNote;
     public bool HasExLevel => ExError || ExWarn || ExInfo || ExNote;
-    public bool HasAnyCriteria { get; }
+    private bool HasLegacyCriteria { get; }
+    public Func<EventLogDoc, bool>[] FieldPredicates { private get; init; } = [];
+    public bool HasAnyCriteria => HasLegacyCriteria || FieldPredicates.Length > 0;
 
     public LgFilterSnapshot()
     {
         SearchTokens = [];
-        HasAnyCriteria = false;
+        HasLegacyCriteria = false;
     }
 
     public LgFilterSnapshot(
@@ -339,7 +347,7 @@ public sealed class LgFilterSnapshot
         EventsInc = eventsInc;
         EventsEx = eventsEx;
 
-        HasAnyCriteria = SearchTokens.Length > 0
+        HasLegacyCriteria = SearchTokens.Length > 0
             || ImportanceIndex > 0
             || HasIncLevel || HasExLevel
             || (ExcludedEvents != null && ExcludedEvents.Count > 0)
@@ -353,6 +361,10 @@ public sealed class LgFilterSnapshot
 
     public bool Matches(EventLogDoc doc)
     {
+        foreach (var matchesField in FieldPredicates)
+        {
+            if (!matchesField(doc)) return false;
+        }
         // 1. Поисковый запрос с поддержкой отрицаний '!' и '-'
         if (SearchTokens.Length > 0)
         {

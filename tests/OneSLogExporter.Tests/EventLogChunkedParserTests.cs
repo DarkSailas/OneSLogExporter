@@ -109,6 +109,25 @@ public sealed class EventLogChunkedParserTests : IDisposable
     }
 
     [Fact]
+    public async Task Chunked_LongEntries_ShouldFlushByVolumeAndResumeWithoutDuplicates()
+    {
+        var comment = new string('x', 64 * 1024);
+        var entries = Enumerable.Range(0, 160)
+            .Select(i => Entry("20260817120001", comment + i))
+            .ToArray();
+        await File.WriteAllTextAsync(_file, string.Concat(entries), new UTF8Encoding(false));
+
+        var (docs, resumes, final) = await ParseAsync(_file, 0, batchSize: 1000);
+
+        docs.Should().HaveCount(entries.Length);
+        resumes.Should().HaveCountGreaterThan(1);
+        final.Should().Be(new FileInfo(_file).Length);
+        var (remaining, _, _) = await ParseAsync(_file, resumes[0]);
+        remaining.Should().NotBeEmpty().And.HaveCountLessThan(docs.Count);
+        remaining.Select(d => d.Id).Should().Equal(docs.Skip(docs.Count - remaining.Count).Select(d => d.Id));
+    }
+
+    [Fact]
     public async Task Chunked_KnownIds_ShouldBeSkippedAndIdsDeterministic()
     {
         var content = Entry("20260817120001", "one") + Entry("20260817120002", "two");

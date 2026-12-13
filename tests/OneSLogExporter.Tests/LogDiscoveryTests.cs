@@ -27,6 +27,56 @@ public sealed class LogDiscoveryTests : IDisposable
     }
 
     [Fact]
+    public void FindTechLogFileEntries_SkipsClusterRegistrySegmentsDuringDirectoryScan()
+    {
+        var registry = Directory.CreateDirectory(Path.Combine(_testRoot, "reg_1541", "cluster"));
+        var segment = Path.Combine(registry.FullName, "00000007.log");
+        var techFile = Path.Combine(registry.FullName, "26121222.log");
+        var customFile = Path.Combine(_testRoot, "00000006.log");
+        File.WriteAllText(segment, "registry segment");
+        File.WriteAllText(techFile, "tech log");
+        File.WriteAllText(customFile, "custom log");
+        using var lockedSegment = File.Open(segment, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+
+        LogDiscovery.FindTechLogFileEntries(_testRoot, CancellationToken.None).Select(file => file.FilePath)
+            .Should().BeEquivalentTo(new[] { techFile, customFile });
+        LogDiscovery.FindTechLogFileEntries(segment, CancellationToken.None).Should().ContainSingle(file => file.FilePath == segment);
+    }
+
+    [Fact]
+    public void GuiDiscovery_FindsJournalsUnderHiddenSystemDirectories()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var baseDir = Directory.CreateDirectory(Path.Combine(_testRoot, "reg_1541", "base"));
+        var logDir = baseDir.CreateSubdirectory("1Cv8Log");
+        var techFile = Path.Combine(baseDir.FullName, "26121310.log");
+        var eventFile = Path.Combine(logDir.FullName, "20261213100000.lgp");
+        File.WriteAllText(techFile, "tech log");
+        File.WriteAllText(eventFile, "event log");
+        baseDir.Attributes |= FileAttributes.Hidden | FileAttributes.System;
+        File.SetAttributes(eventFile, FileAttributes.Hidden);
+
+        LogDiscovery.FindTechLogFileEntries(_testRoot, CancellationToken.None)
+            .Should().ContainSingle(file => file.FilePath == techFile);
+        LogDiscovery.ScanEventLogFiles(_testRoot)
+            .Should().ContainSingle(file => file.FilePath == eventFile);
+    }
+
+    [Fact]
+    public void FindTechLogFileEntries_RecognizesNumberedTechLogByHeader()
+    {
+        var registry = Directory.CreateDirectory(Path.Combine(_testRoot, "reg_1541", "rphost_1234"));
+        var techFile = Path.Combine(registry.FullName, "00000006.log");
+        var segment = Path.Combine(registry.FullName, "00000007.log");
+        File.WriteAllText(techFile, "23:48.384002-31985,DBMSSQL,5,Usr=Operator");
+        File.WriteAllText(segment, "registry segment");
+
+        LogDiscovery.FindTechLogFileEntries(_testRoot, CancellationToken.None)
+            .Should().ContainSingle(file => file.FilePath == techFile);
+    }
+
+    [Fact]
     public void FindTechLogFiles_WithSingleFile_ShouldDiscoverDirectly()
     {
         var singleFile = Path.Combine(_testRoot, "26083114.log");

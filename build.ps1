@@ -96,53 +96,6 @@ Copy-Item -Path (Join-Path $root "src\OneSLogExporter.Service\appsettings.json")
 Copy-Item -Path (Join-Path $root "src\OneSLogExporter.Service\icon.ico") -Destination $publishServiceDir -Force -ErrorAction SilentlyContinue
 Copy-Item -Path (Join-Path $root "src\OneSLogExporter.Gui\icon.ico") -Destination $publishGuiDir -Force -ErrorAction SilentlyContinue
 
-# Auto-sync publish binaries and code to target folders if they exist and differ from root
-$peerDir = if ($root -match "\\work\\Production\\") { $root -replace "\\work\\Production\\", "\work\Github\" } else { $root -replace "\\work\\Github\\", "\work\Production\" }
-$syncTargets = @($peerDir, "X:\Production\OneSLogExporter", "X:\Github\OneSLogExporter") | Where-Object { 
-    (Test-Path $_) -and ((Get-Item $_).FullName.TrimEnd('\') -ne (Get-Item $root).FullName.TrimEnd('\'))
-}
-foreach ($target in $syncTargets) {
-    Write-Host "Syncing build artifacts and sources to $target..." -ForegroundColor Yellow
-    
-    # Save existing target appsettings so production configs are never overwritten
-    $targetConfigs = @{}
-    if (Test-Path $target) {
-        Get-ChildItem -Path $target -Recurse -Filter "appsettings*.json" -File -ErrorAction SilentlyContinue | ForEach-Object {
-            $rel = $_.FullName.Substring((Get-Item $target).FullName.TrimEnd('\').Length)
-            $targetConfigs[$rel] = [IO.File]::ReadAllText($_.FullName)
-        }
-    }
-
-    $tPublish = Join-Path $target "publish"
-    New-Item -ItemType Directory -Path (Join-Path $tPublish "Gui") -Force | Out-Null
-    New-Item -ItemType Directory -Path (Join-Path $tPublish "Service") -Force | Out-Null
-    Get-ChildItem -Path (Join-Path $tPublish "Gui") -Include *.dll,*.exe,*.pdb,*.deps.json,*.runtimeconfig.json -File -Recurse -ErrorAction SilentlyContinue | Remove-Item -Force
-    Get-ChildItem -Path (Join-Path $tPublish "Service") -Include *.dll,*.exe,*.pdb,*.deps.json,*.runtimeconfig.json -File -Recurse -ErrorAction SilentlyContinue | Remove-Item -Force
-    Copy-Item -Path (Join-Path $publishGuiDir "*") -Destination (Join-Path $tPublish "Gui") -Recurse -Force -ErrorAction SilentlyContinue
-    Copy-Item -Path (Join-Path $publishServiceDir "*") -Destination (Join-Path $tPublish "Service") -Recurse -Force -ErrorAction SilentlyContinue
-    
-    # Sync source files and solution assets
-    Copy-Item -Path (Join-Path $root "src\*") -Destination (Join-Path $target "src") -Recurse -Force -ErrorAction SilentlyContinue
-    Copy-Item -Path (Join-Path $root "tests\*") -Destination (Join-Path $target "tests") -Recurse -Force -ErrorAction SilentlyContinue
-    Get-ChildItem -Path (Join-Path $root "scripts") -File | Copy-Item -Destination (Join-Path $target "scripts") -Force -ErrorAction SilentlyContinue
-    Copy-Item -Path (Join-Path $root "README.md") -Destination (Join-Path $target "README.md") -Force -ErrorAction SilentlyContinue
-    Copy-Item -Path (Join-Path $root "build.ps1") -Destination (Join-Path $target "build.ps1") -Force -ErrorAction SilentlyContinue
-    Copy-Item -Path (Join-Path $root "Directory.Build.props") -Destination (Join-Path $target "Directory.Build.props") -Force -ErrorAction SilentlyContinue
-    Copy-Item -Path (Join-Path $root ".gitignore") -Destination (Join-Path $target ".gitignore") -Force -ErrorAction SilentlyContinue
-    Copy-Item -Path (Join-Path $root "OneSLogExporter.slnx") -Destination (Join-Path $target "OneSLogExporter.slnx") -Force -ErrorAction SilentlyContinue
-    Copy-Item -Path (Join-Path $root "OneSLogExporter.sln") -Destination (Join-Path $target "OneSLogExporter.sln") -Force -ErrorAction SilentlyContinue
-
-    # Restore preserved target configurations
-    foreach ($entry in $targetConfigs.GetEnumerator()) {
-        $destPath = Join-Path $target $entry.Key.TrimStart('\', '/')
-        if (Test-Path (Split-Path $destPath -Parent)) {
-            [IO.File]::WriteAllText($destPath, $entry.Value)
-        }
-    }
-
-    Write-Host "       Synced OK -> $target" -ForegroundColor Green
-}
-
 Write-Host "       OK" -ForegroundColor Green
 Write-Host ""
 Write-Host "  ==============================" -ForegroundColor Cyan
